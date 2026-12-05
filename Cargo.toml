@@ -11,12 +11,15 @@ name = "iris"
 path = "src/main.rs"
 
 [dependencies]
+async-channel = "2.3"
 clap = { version = "4.5", features = ["derive"] }
 crossbeam-channel = "0.5"
 fast_image_resize = "5.0"
 flate2 = "1.0"
+gtk4 = { version = "0.9", package = "gtk4", features = ["v4_14"] }
 image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg"] }
 kamadak-exif = "0.5"
+libadwaita = { version = "0.7", package = "libadwaita", features = ["v1_5"] }
 lru = "0.12"
 rayon = "1.10"
 semver = "1.0"

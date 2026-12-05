@@ -251,6 +251,23 @@ impl ImageCache {
             .and_then(|mut c| c.get(&(asset_id, CacheTier::FullPreview)))
     }
 
+    /// Inserts a decoded full preview into the cache.
+    pub fn insert_full(&self, asset_id: usize, img: Arc<DecodedImage>) {
+        if let Ok(mut c) = self.full_cache.lock() {
+            c.insert((asset_id, CacheTier::FullPreview), img);
+        }
+    }
+
+    /// Returns the current request epoch.
+    pub fn current_epoch(&self) -> u64 {
+        self.request_epoch.load(Ordering::Acquire)
+    }
+
+    /// Increments the request epoch to cancel obsolete background jobs and returns the new epoch.
+    pub fn advance_epoch(&self) -> u64 {
+        self.request_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     /// Advances the request epoch (cancelling stale queued jobs) and schedules
     /// predictive pre-fetching for `N+1, N+2, N+3, N-1, N-2` in decreasing priority.
     pub fn prefetch_around(&self, assets: &[PhotoAsset], current_idx: usize) {

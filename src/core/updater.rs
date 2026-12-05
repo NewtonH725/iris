@@ -111,6 +111,17 @@ pub fn download_and_install_update<F>(info: &ReleaseInfo, mut progress_cb: F) ->
 where
     F: FnMut(&str),
 {
+    download_and_install_update_with_progress(info, |_, msg| progress_cb(msg))
+}
+
+/// Same as `download_and_install_update`, but reports `(fraction_0_to_1, status_message)`.
+pub fn download_and_install_update_with_progress<F>(
+    info: &ReleaseInfo,
+    mut progress_cb: F,
+) -> IrisResult<()>
+where
+    F: FnMut(f64, &str),
+{
     let current_exe = std::env::current_exe()
         .map_err(|e| IrisError::Updater(format!("Cannot locate current_exe: {e}")))?;
     let exe_dir = current_exe
@@ -135,19 +146,19 @@ fn install_into_target<F>(
     progress_cb: &mut F,
 ) -> IrisResult<()>
 where
-    F: FnMut(&str),
+    F: FnMut(f64, &str),
 {
     let archive_path = staging_dir.join(ASSET_NAME);
     let checksum_path = staging_dir.join(CHECKSUM_NAME);
 
-    progress_cb("Downloading checksum...");
+    progress_cb(0.10, "Download checksum SHA256...");
     download_to_file(&info.checksum_url, &checksum_path)?;
     let expected_sha = parse_sha256_file(&fs::read_to_string(&checksum_path)?)?;
 
-    progress_cb("Downloading release archive...");
+    progress_cb(0.35, "Download archivio release...");
     download_to_file(&info.download_url, &archive_path)?;
 
-    progress_cb("Verifying SHA256...");
+    progress_cb(0.75, "Verifica integrità SHA256...");
     let actual_sha = compute_file_sha256(&archive_path)?;
     if actual_sha != expected_sha {
         return Err(IrisError::ChecksumMismatch {
@@ -156,15 +167,15 @@ where
         });
     }
 
-    progress_cb("Extracting binary...");
+    progress_cb(0.88, "Estrazione binario...");
     let extracted_bin = extract_binary_from_tar_gz(&archive_path, staging_dir)?;
     let mut perms = fs::metadata(&extracted_bin)?.permissions();
     perms.set_mode(0o755);
     fs::set_permissions(&extracted_bin, perms)?;
 
-    progress_cb("Replacing executable atomically...");
+    progress_cb(0.96, "Sostituzione atomica eseguibile...");
     fs::rename(&extracted_bin, target_exe)?;
-    progress_cb("Update installed.");
+    progress_cb(1.0, "Aggiornamento installato.");
     Ok(())
 }
 

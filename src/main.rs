@@ -18,6 +18,10 @@ struct Cli {
     /// Check GitHub Releases for a newer version
     #[arg(long)]
     check_update: bool,
+
+    /// Optional photo file or folder to open in the GUI
+    #[arg(value_name = "PATH")]
+    paths: Vec<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -38,11 +42,7 @@ fn main() -> ExitCode {
         return run_bench(&dir);
     }
 
-    println!(
-        "Iris Core Engine v{} — usa `--bench <cartella>` o `--check-update`.",
-        env!("CARGO_PKG_VERSION")
-    );
-    ExitCode::SUCCESS
+    iris::ui::app::run_gui(cli.paths)
 }
 
 fn run_check_update() -> ExitCode {

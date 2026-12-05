@@ -22,3 +22,12 @@ Fornire un motore Rust ad alte prestazioni (headless e verificabile da CLI) per 
 ## Vincoli di Sicurezza e Affidabilità
 - Nessun `unwrap()` o `expect()` nei percorsi di I/O, decodifica o rete.
 - `LibRawHandle` è `!Send` / `!Sync` concettualmente: ogni thread worker istanzia e distrugge il proprio handle `libraw_r` localmente.
+
+## Architettura UI GNOME Nativa (`src/ui/` — Fase 2)
+- **`app.rs` & `style.css`**: Inizializzazione `adw::Application` (`io.github.newtonh725.Iris`) con `ApplicationFlags::HANDLES_OPEN`, tema scuro forzato (`adw::ColorScheme::ForceDark`), sfondo neutro `#121212` e superfici `#1c1c1e` caricate via `gtk::CssProvider`.
+- **`canvas.rs` (`IrisCanvas`)**: Custom `gtk::Widget` (subclass `WidgetImpl`) che carica `DecodedImage` in `gdk::MemoryTexture` (`R8g8b8a8`) e disegna direttamente su GPU in `snapshot()` tramite `append_scaled_texture` (`Trilinear` in riduzione, `Linear` ≤ 200%, `Nearest` > 200%). Gestisce zoom pixel-accurate (`scale == 1.0` = 100% nativo HiDPI-aware), press-and-hold (`160 ms`) per verifica fuoco al 100% centrata sul cursore, click toggle `Fit`/`100%`, pan con clamping, scroll wheel e pinch touchpad (`GestureZoom`).
+- **`histogram_widget.rs` (`HistogramWidget`)**: `gtk::DrawingArea` (~110 px) con griglia a 4 stop e curve RGB semitrasparenti + luminanza bianca scalate sul picco normalizzato.
+- **`exif_panel.rs` (`ExifPanel`)**: Sidebar destra in `adw::OverlaySplitView` con Istogramma RGB, Esposizione & Ottica, File & Colore, più formatters per i badge (`RAW+JPG`, `RAW`, `JPG`) e la pillola floating inferiore.
+- **`window.rs` (`IrisWindow`)**: `adw::ApplicationWindow` con `ToastOverlay` -> `OverlaySplitView` -> `gtk::Overlay` (HeaderBar overlay, frecce laterali, pillola EXIF, spinner ritardato 120 ms sui cache miss). Tutta la decodifica e scansione gira su thread worker (`rayon` / `std::thread`) comunicando con il `MainContext` GTK via `async-channel` e `request_epoch`. Supporta Drag & Drop (`gio::File`), `gtk::FileDialog`, scorciatoie (`Destra`/`Sinistra`, `Z`/`1`, `I`, `Tab`, `F11`/`F`/`Esc`, `Ctrl+O`) e fullscreen borderless con auto-hide chrome/cursore dopo 2.0 s di inattività.
+- **`update_dialog.rs`**: Controllo asincrono all'avvio su GitHub Releases; se presente una nuova versione mostra `adw::AlertDialog` con note di rilascio, dialogo di avanzamento (`gtk::ProgressBar`) e riavvio automatico via `restart_current_app()`.
+

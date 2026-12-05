@@ -1,0 +1,74 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use adw::prelude::*;
+use gtk4 as gtk;
+use gtk4::{gdk, gio};
+use libadwaita as adw;
+
+use crate::ui::window::IrisWindow;
+
+pub const APP_ID: &str = "io.github.newtonh725.Iris";
+const STYLE_CSS: &str = include_str!("style.css");
+
+/// Launches the native GNOME Libadwaita GUI application.
+pub fn run_gui(initial_paths: Vec<PathBuf>) -> ExitCode {
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_OPEN)
+        .build();
+
+    app.connect_startup(|_| {
+        adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
+        load_css();
+    });
+
+    let initial_for_activate = initial_paths.clone();
+    app.connect_activate(move |app| {
+        let target = initial_for_activate.first().cloned();
+        present_window(app, target);
+    });
+
+    app.connect_open(move |app, files, _| {
+        let target = files.first().and_then(|f| f.path());
+        present_window(app, target);
+    });
+
+    // Pass only program name to GTK so our clap flags don't confuse GApplication
+    let program_arg = std::env::args()
+        .next()
+        .unwrap_or_else(|| "iris".to_string());
+    let exit_code = app.run_with_args(&[program_arg]);
+    if exit_code == gtk::glib::ExitCode::SUCCESS {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn present_window(app: &adw::Application, initial_path: Option<PathBuf>) {
+    if let Some(existing) = app.active_window() {
+        if let Some(path) = initial_path {
+            if let Some(win) = existing.downcast_ref::<IrisWindow>() {
+                win.open_path(path);
+            }
+        }
+        existing.present();
+        return;
+    }
+
+    let win = IrisWindow::new(app, initial_path);
+    win.present();
+}
+
+fn load_css() {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(STYLE_CSS);
+    if let Some(display) = gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
