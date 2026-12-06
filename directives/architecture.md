@@ -31,3 +31,18 @@ Fornire un motore Rust ad alte prestazioni (headless e verificabile da CLI) per 
 - **`window.rs` (`IrisWindow`)**: `adw::ApplicationWindow` con `ToastOverlay` -> `OverlaySplitView` -> `gtk::Overlay` (HeaderBar overlay, frecce laterali, pillola EXIF, spinner ritardato 120 ms sui cache miss). Tutta la decodifica e scansione gira su thread worker (`rayon` / `std::thread`) comunicando con il `MainContext` GTK via `async-channel` e `request_epoch`. Supporta Drag & Drop (`gio::File`), `gtk::FileDialog`, scorciatoie (`Destra`/`Sinistra`, `Z`/`1`, `I`, `Tab`, `F11`/`F`/`Esc`, `Ctrl+O`) e fullscreen borderless con auto-hide chrome/cursore dopo 2.0 s di inattività.
 - **`update_dialog.rs`**: Controllo asincrono all'avvio su GitHub Releases; se presente una nuova versione mostra `adw::AlertDialog` con note di rilascio, dialogo di avanzamento (`gtk::ProgressBar`) e riavvio automatico via `restart_current_app()`.
 
+## Culling, Sidecar `.xmp` & Griglia Virtualizzata (Fase 3)
+- **Schema `.xmp` (`src/core/xmp.rs`)**: Compatibile con Lightroom, Darktable e digiKam:
+  - `xmp:Rating` (`0..5`) per le stelle.
+  - `digiKam:PickLabel` (`0` = None, `1` = Rejected, `3` = Picked) per i flag, indipendenti dalle stelle.
+  - Scrittura **non distruttiva** (preserva `crs:*`, `darktable:*`, ecc.) e **atomica** (file temporaneo nella stessa directory + `std::fs::rename`).
+- **Azioni Culling & Undo (`src/core/culling.rs`)**:
+  - Tutte le operazioni agiscono sull'intera coppia `RAW + JPG + XMP` (`PhotoAsset::all_associated_paths()`).
+  - Cestinamento sicuro esclusivamente tramite specifica FreeDesktop Trash (`trash::delete_all` / `trash::os_limited::restore_all`), mai `remove_file`.
+  - Copia/spostamento in `<cartella>/Selezionate/` con gestione collisioni (salto se identico per dimensione, altrimenti suffisso `_N`).
+  - `UndoManager` (ultime 30 azioni): `MetadataChange`, `Trashed`, `CopiedToSelected`, `MovedToSelected`.
+- **Pipeline Reattiva GTK4 (`photo_object.rs`, `grid_view.rs`, `filmstrip.rs`)**:
+  - `gio::ListStore` (`PhotoObject`) → `gtk::CustomFilter` + `gtk::FilterListModel` → `gtk::SingleSelection` condiviso tra Vista Singola, Filmstrip (`gtk::Revealer` + `ListView` orizzontale) e Griglia (`gtk::GridView`).
+  - Virtualizzazione reale in `SignalListItemFactory` con disconnessione dei signal handler in `unbind`.
+- **Scorciatoie Culling**: `G` (Griglia/Singola), `B` (Filmstrip), `P` (Picked), `X` (Rejected), `U` (Unflag), `0`–`5` (Stelle), `Canc` (Cestino), `Shift+C` / `Shift+M` (Copia/Sposta in `Selezionate/`), `Ctrl+Z` (Undo), `Ctrl +/-` (Dimensione miniature `140..320 px`).
+

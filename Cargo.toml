@@ -21,6 +21,7 @@ image = { version = "0.25", default-features = false, features = ["png", "webp",
 kamadak-exif = "0.5"
 libadwaita = { version = "0.7", package = "libadwaita", features = ["v1_5"] }
 lru = "0.12"
+quick-xml = "0.37"
 rayon = "1.10"
 semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -30,6 +31,7 @@ tar = "0.4"
 thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+trash = "5.2"
 ureq = { version = "2.12", features = ["json"] }
 zune-jpeg = "0.4"
 

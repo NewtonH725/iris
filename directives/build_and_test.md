@@ -45,3 +45,4 @@ Lo script esegue in sequenza e fallisce al primo errore:
 - Se `cargo` / `rustc` sono installati in `~/.cargo/bin` e non presenti nel `PATH` non interattivo, `execution/verify_build.py` aggiunge automaticamente `~/.cargo/bin` al `PATH` di esecuzione.
 - `bindgen` richiede `libclang-dev` e `libraw-dev` installati per trovare `libraw/libraw.h`.
 - La GUI richiede `gtk4 >= 4.14` (`v4_14`) e `libadwaita-1 >= 1.5` (`v1_5`); i flag CLI (`--bench`, `--check-update`, `--help`, `--version`) vengono gestiti prima di inizializzare GTK e funzionano anche in ambienti headless senza display X11/Wayland.
+- I test unitari di `culling` e `xmp` creano directory temporanee in `std::env::temp_dir()` e le rimuovono al termine; il cestinamento FreeDesktop reale non viene invocato nei test automatici per non sporcare il Cestino dell'utente.

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crate::core::types::{AssetKind, IrisError, IrisResult, PhotoAsset};
+use crate::core::xmp::read_xmp;
 
 const RAW_EXTENSIONS: &[&str] = &[
     "raf", "dng", "arw", "nef", "cr2", "cr3", "orf", "rw2", "pef", "srw", "rwl", "3fr",
@@ -163,6 +164,12 @@ pub fn scan_path(target: &Path, sort_order: SortOrder) -> IrisResult<ScanResult>
                 (None, Some(_)) => AssetKind::JpgOnly,
                 (None, None) => return None,
             };
+            let culling = g
+                .xmp_path
+                .as_deref()
+                .and_then(|p| read_xmp(p).ok())
+                .unwrap_or_default();
+
             Some(PhotoAsset {
                 id: 0,
                 stem: g.stem,
@@ -172,6 +179,7 @@ pub fn scan_path(target: &Path, sort_order: SortOrder) -> IrisResult<ScanResult>
                 kind,
                 file_size_bytes: g.file_size_bytes,
                 modified_ts: g.modified_ts,
+                culling,
             })
         })
         .collect();

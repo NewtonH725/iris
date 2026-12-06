@@ -31,9 +31,48 @@ pub enum IrisError {
 
     #[error("Checksum mismatch: expected {expected}, got {actual}")]
     ChecksumMismatch { expected: String, actual: String },
+
+    #[error("XMP sidecar error: {0}")]
+    Xmp(String),
+
+    #[error("Culling/Trash operation error: {0}")]
+    Culling(String),
 }
 
 pub type IrisResult<T> = Result<T, IrisError>;
+
+/// Culling pick flag compatible with Lightroom / digiKam (`digiKam:PickLabel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum PickFlag {
+    #[default]
+    None = 0,
+    Rejected = 1,
+    Picked = 3,
+}
+
+impl PickFlag {
+    pub fn from_u8(val: u8) -> Self {
+        match val {
+            1 => Self::Rejected,
+            3 => Self::Picked,
+            _ => Self::None,
+        }
+    }
+
+    pub fn as_digikam_label(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Non-destructive culling metadata stored in `.xmp` sidecars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CullingMetadata {
+    /// Star rating (`0..=5`).
+    pub rating: u8,
+    /// Pick / Reject flag.
+    pub pick: PickFlag,
+}
 
 /// Classification of a grouped photographic asset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,12 +93,34 @@ pub struct PhotoAsset {
     pub kind: AssetKind,
     pub file_size_bytes: u64,
     pub modified_ts: i64,
+    pub culling: CullingMetadata,
 }
 
 impl PhotoAsset {
     /// Returns the preferred path for EXIF/metadata inspection.
     pub fn primary_path(&self) -> Option<&PathBuf> {
         self.raw_path.as_ref().or(self.jpg_path.as_ref())
+    }
+
+    /// Returns all existing associated files for synchronized culling (`RAW`, `JPG`, `XMP`).
+    pub fn all_associated_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::with_capacity(3);
+        if let Some(ref p) = self.raw_path {
+            if p.exists() {
+                paths.push(p.clone());
+            }
+        }
+        if let Some(ref p) = self.jpg_path {
+            if p.exists() {
+                paths.push(p.clone());
+            }
+        }
+        if let Some(ref p) = self.xmp_path {
+            if p.exists() {
+                paths.push(p.clone());
+            }
+        }
+        paths
     }
 }
 

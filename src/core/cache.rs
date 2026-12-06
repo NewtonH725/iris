@@ -251,6 +251,21 @@ impl ImageCache {
             .and_then(|mut c| c.get(&(asset_id, CacheTier::FullPreview)))
     }
 
+    /// Checks whether a thumbnail is currently cached.
+    pub fn peek_thumbnail(&self, asset_id: usize, max_edge: u32) -> Option<Arc<DecodedImage>> {
+        self.thumb_cache
+            .lock()
+            .ok()
+            .and_then(|mut c| c.get(&(asset_id, CacheTier::Thumbnail(max_edge))))
+    }
+
+    /// Inserts a decoded thumbnail into the thumbnail cache.
+    pub fn insert_thumbnail(&self, asset_id: usize, max_edge: u32, img: Arc<DecodedImage>) {
+        if let Ok(mut c) = self.thumb_cache.lock() {
+            c.insert((asset_id, CacheTier::Thumbnail(max_edge)), img);
+        }
+    }
+
     /// Inserts a decoded full preview into the cache.
     pub fn insert_full(&self, asset_id: usize, img: Arc<DecodedImage>) {
         if let Ok(mut c) = self.full_cache.lock() {

@@ -99,3 +99,85 @@
 .iris-hidden-chrome {
     opacity: 0;
 }
+
+.iris-grid-card {
+    background-color: #1c1c1e;
+    border: 2px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    padding: 4px;
+    transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.iris-filmstrip-bar {
+    background-color: rgba(18, 18, 18, 0.86);
+    border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.iris-filmstrip-list {
+    background: transparent;
+    padding: 4px 8px;
+}
+
+.iris-filmstrip-card {
+    background-color: #1c1c1e;
+    border: 2px solid rgba(255, 255, 255, 0.08);
+    border-radius: 8px;
+    padding: 2px;
+}
+
+.iris-card-picked {
+    border-color: #22c55e;
+}
+
+.iris-card-rejected {
+    border-color: #ef4444;
+}
+
+.iris-pick-dot {
+    border-radius: 999px;
+    padding: 1px 6px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.iris-pick-dot-picked {
+    background-color: rgba(34, 197, 94, 0.88);
+    color: #052e16;
+}
+
+.iris-pick-dot-rejected {
+    background-color: rgba(239, 68, 68, 0.88);
+    color: #ffffff;
+}
+
+.iris-stars-label {
+    color: #f59e0b;
+    font-size: 12px;
+    letter-spacing: 1px;
+}
+
+.iris-star-btn {
+    min-width: 18px;
+    min-height: 18px;
+    padding: 0 2px;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    color: rgba(255, 255, 255, 0.35);
+    font-size: 13px;
+}
+
+.iris-star-btn-active {
+    color: #f59e0b;
+}
+
+.iris-pill-box {
+    background-color: rgba(18, 18, 18, 0.76);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 999px;
+    padding: 4px 14px;
+    color: rgba(255, 255, 255, 0.92);
+    font-size: 12px;
+    font-feature-settings: "tnum";
+    transition: opacity 220ms ease;
+}

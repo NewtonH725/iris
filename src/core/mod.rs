@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod culling;
 pub mod decoder;
 pub mod exif_reader;
 pub mod histogram;
@@ -7,3 +8,4 @@ pub mod raf_fastpath;
 pub mod scanner;
 pub mod types;
 pub mod updater;
+pub mod xmp;
