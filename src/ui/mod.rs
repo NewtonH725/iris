@@ -5,5 +5,6 @@ pub mod filmstrip;
 pub mod grid_view;
 pub mod histogram_widget;
 pub mod photo_object;
+pub mod shortcuts_dialog;
 pub mod update_dialog;
 pub mod window;

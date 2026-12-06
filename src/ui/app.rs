@@ -10,6 +10,9 @@ use crate::ui::window::IrisWindow;
 
 pub const APP_ID: &str = "io.github.newtonh725.Iris";
 const STYLE_CSS: &str = include_str!("style.css");
+const DEV_ICON_SCALABLE: &[u8] = include_bytes!("../../packaging/io.github.newtonh725.Iris.svg");
+const DEV_ICON_SYMBOLIC: &[u8] =
+    include_bytes!("../../packaging/io.github.newtonh725.Iris-symbolic.svg");
 
 /// Launches the native GNOME Libadwaita GUI application.
 pub fn run_gui(initial_paths: Vec<PathBuf>) -> ExitCode {
@@ -20,6 +23,8 @@ pub fn run_gui(initial_paths: Vec<PathBuf>) -> ExitCode {
 
     app.connect_startup(|_| {
         adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
+        gtk::Window::set_default_icon_name(APP_ID);
+        ensure_dev_icon_theme();
         load_css();
     });
 
@@ -70,5 +75,37 @@ fn load_css() {
             &provider,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+    }
+}
+
+fn ensure_dev_icon_theme() {
+    let Some(display) = gdk::Display::default() else {
+        return;
+    };
+    let theme = gtk::IconTheme::for_display(&display);
+    if theme.has_icon(APP_ID) {
+        return;
+    }
+
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("iris-dev-icons");
+
+    let scalable_dir = base.join("hicolor/scalable/apps");
+    let symbolic_dir = base.join("hicolor/symbolic/apps");
+    if std::fs::create_dir_all(&scalable_dir).is_ok()
+        && std::fs::create_dir_all(&symbolic_dir).is_ok()
+    {
+        let _ = std::fs::write(
+            scalable_dir.join("io.github.newtonh725.Iris.svg"),
+            DEV_ICON_SCALABLE,
+        );
+        let _ = std::fs::write(
+            symbolic_dir.join("io.github.newtonh725.Iris-symbolic.svg"),
+            DEV_ICON_SYMBOLIC,
+        );
+        theme.add_search_path(&base);
     }
 }

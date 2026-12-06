@@ -1,0 +1,138 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::core::types::{IrisError, IrisResult};
+
+/// Persistent user preferences stored at `~/.config/iris/config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub window_width: i32,
+    pub window_height: i32,
+    pub is_maximized: bool,
+    pub exif_panel_open: bool,
+    pub filmstrip_open: bool,
+    pub grid_thumb_size: u32,
+    pub check_updates_on_startup: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            window_width: 1360,
+            window_height: 860,
+            is_maximized: false,
+            exif_panel_open: false,
+            filmstrip_open: false,
+            grid_thumb_size: 210,
+            check_updates_on_startup: true,
+        }
+    }
+}
+
+impl AppConfig {
+    /// Resolves `$XDG_CONFIG_HOME/iris/config.json` or `$HOME/.config/iris/config.json`.
+    pub fn default_path() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+        base.map(|b| b.join("iris").join("config.json"))
+    }
+
+    /// Loads config from the default path, falling back to `Default` if missing or invalid.
+    pub fn load_or_default() -> Self {
+        Self::default_path()
+            .map(|p| Self::load_from_path(&p))
+            .unwrap_or_default()
+    }
+
+    /// Loads config from a specific path, falling back to `Default` on any error.
+    pub fn load_from_path(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    /// Saves config atomically to the default path (`temp + rename`).
+    pub fn save(&self) -> IrisResult<()> {
+        let path = Self::default_path()
+            .ok_or_else(|| IrisError::InvalidPath("Cannot resolve config directory".to_string()))?;
+        self.save_to_path(&path)
+    }
+
+    /// Saves config atomically to a specific path (`temp + rename`).
+    pub fn save_to_path(&self, path: &Path) -> IrisResult<()> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| IrisError::InvalidPath(path.display().to_string()))?;
+        if !parent.exists() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| IrisError::InvalidPath(format!("JSON serialize error: {e}")))?;
+
+        let tmp_path = parent.join(".config.json.iris-tmp");
+        {
+            let mut f = File::create(&tmp_path)?;
+            f.write_all(json.as_bytes())?;
+            f.write_all(b"\n")?;
+            f.sync_all()?;
+        }
+
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("iris_cfg_test_{name}_{nanos}"));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn test_config_roundtrip_and_corrupt_fallback() {
+        let dir = make_temp_dir("roundtrip");
+        let cfg_path = dir.join("iris").join("config.json");
+
+        // Missing file -> defaults
+        let missing = AppConfig::load_from_path(&cfg_path);
+        assert_eq!(missing, AppConfig::default());
+
+        // Save & reload
+        let custom = AppConfig {
+            window_width: 1600,
+            window_height: 980,
+            is_maximized: true,
+            exif_panel_open: true,
+            filmstrip_open: true,
+            grid_thumb_size: 260,
+            check_updates_on_startup: false,
+        };
+        custom.save_to_path(&cfg_path).expect("save config");
+        let loaded = AppConfig::load_from_path(&cfg_path);
+        assert_eq!(loaded, custom);
+
+        // Corrupt JSON -> defaults
+        fs::write(&cfg_path, b"{corrupt json").expect("write corrupt");
+        let fallback = AppConfig::load_from_path(&cfg_path);
+        assert_eq!(fallback, AppConfig::default());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

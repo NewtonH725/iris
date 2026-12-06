@@ -61,10 +61,17 @@ def main() -> int:
         print(f"[FAIL] Release binary not found at {binary_path}", file=sys.stderr)
         return 1
 
-    # 3. Package tar.gz in .tmp/
+    # 3. Package tar.gz in .tmp/ (binary + Adwaita SVG icons)
     archive_path = tmp_dir / ASSET_NAME
+    packaging_dir = repo_root / "packaging"
+    scalable_icon = packaging_dir / "io.github.newtonh725.Iris.svg"
+    symbolic_icon = packaging_dir / "io.github.newtonh725.Iris-symbolic.svg"
     with tarfile.open(archive_path, "w:gz") as tar:
         tar.add(binary_path, arcname="iris")
+        if scalable_icon.is_file():
+            tar.add(scalable_icon, arcname="io.github.newtonh725.Iris.svg")
+        if symbolic_icon.is_file():
+            tar.add(symbolic_icon, arcname="io.github.newtonh725.Iris-symbolic.svg")
     print(f"[OK] Packaged {archive_path}", flush=True)
 
     # 4. Generate .sha256

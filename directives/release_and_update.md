@@ -2,7 +2,7 @@
 
 ## Convenzioni GitHub Releases
 - **Repository**: `NewtonH725/iris`
-- **Asset binario**: `iris-linux-x86_64.tar.gz` (contiene il binario `iris` alla radice dell'archivio)
+- **Asset binario**: `iris-linux-x86_64.tar.gz` (contiene `iris` alla radice dell'archivio, più `io.github.newtonh725.Iris.svg` e `io.github.newtonh725.Iris-symbolic.svg`)
 - **Checksum**: `iris-linux-x86_64.tar.gz.sha256` (formato standard `sha256sum`: `<hex>  iris-linux-x86_64.tar.gz`)
 - **Tag**: `vX.Y.Z` corrispondente a `version = "X.Y.Z"` in `Cargo.toml`.
 

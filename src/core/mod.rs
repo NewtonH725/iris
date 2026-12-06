@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod config;
 pub mod culling;
 pub mod decoder;
 pub mod exif_reader;

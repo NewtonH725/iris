@@ -1,10 +1,10 @@
 [package]
 name = "iris"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Fast native GNOME RAW photo viewer and culling tool for Linux"
 repository = "https://github.com/NewtonH725/iris"
-license = "MIT"
+license = "GPL-3.0"
 
 [[bin]]
 name = "iris"

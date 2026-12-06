@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="almondGrad" x1="0" y1="20" x2="0" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3e3e46"/>
+      <stop offset="50%" stop-color="#28282e"/>
+      <stop offset="100%" stop-color="#19191e"/>
+    </linearGradient>
+    <linearGradient id="rimGrad" x1="0" y1="22" x2="0" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8e8e98"/>
+      <stop offset="100%" stop-color="#484852"/>
+    </linearGradient>
+    <linearGradient id="bladeA" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#3a3a42"/>
+      <stop offset="100%" stop-color="#242428"/>
+    </linearGradient>
+    <linearGradient id="bladeB" x1="1" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#34343c"/>
+      <stop offset="100%" stop-color="#202024"/>
+    </linearGradient>
+    <radialGradient id="coatingCyan" cx="38%" cy="34%" r="55%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.72"/>
+      <stop offset="65%" stop-color="#0284c7" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#0284c7" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="coatingAmber" cx="68%" cy="68%" r="48%">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#f59e0b" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="irisClip">
+      <circle cx="64" cy="64" r="31"/>
+    </clipPath>
+  </defs>
+
+  <!-- Subtle GNOME drop shadow -->
+  <path d="M10 66 C26 36, 44 26, 64 26 C84 26, 102 36, 118 66 C102 96, 84 106, 64 106 C44 106, 26 96, 10 66 Z"
+        fill="#000000" fill-opacity="0.32"/>
+
+  <!-- Outer almond eye silhouette -->
+  <path d="M10 64 C26 34, 44 24, 64 24 C84 24, 102 34, 118 64 C102 94, 84 104, 64 104 C44 104, 26 94, 10 64 Z"
+        fill="url(#almondGrad)" stroke="url(#rimGrad)" stroke-width="2.5"/>
+
+  <!-- Recessed iris housing -->
+  <circle cx="64" cy="64" r="33" fill="#141418" stroke="#4a4a54" stroke-width="1.5"/>
+
+  <!-- 6-blade photographic diaphragm -->
+  <g clip-path="url(#irisClip)">
+    <circle cx="64" cy="64" r="31" fill="#18181c"/>
+    <path d="M64 33 L95 33 L76 57 L57 46 Z" fill="url(#bladeA)" stroke="#141418" stroke-width="1.6"/>
+    <path d="M95 33 L95 69 L76 71 L76 49 Z" fill="url(#bladeB)" stroke="#141418" stroke-width="1.6"/>
+    <path d="M95 69 L64 95 L57 76 L76 66 Z" fill="url(#bladeA)" stroke="#141418" stroke-width="1.6"/>
+    <path d="M64 95 L33 95 L52 71 L71 82 Z" fill="url(#bladeB)" stroke="#141418" stroke-width="1.6"/>
+    <path d="M33 95 L33 59 L52 57 L52 79 Z" fill="url(#bladeA)" stroke="#141418" stroke-width="1.6"/>
+    <path d="M33 59 L64 33 L71 52 L52 62 Z" fill="url(#bladeB)" stroke="#141418" stroke-width="1.6"/>
+  </g>
+
+  <!-- Hexagonal dark aperture -->
+  <polygon points="64,51 75.3,57.5 75.3,70.5 64,77 52.7,70.5 52.7,57.5"
+           fill="#0c0c10" stroke="#4e4e58" stroke-width="1.2"/>
+
+  <!-- Multi-coating optical reflections (cyan & amber) -->
+  <circle cx="64" cy="64" r="13" fill="url(#coatingCyan)"/>
+  <circle cx="64" cy="64" r="13" fill="url(#coatingAmber)"/>
+  <circle cx="58.5" cy="58.5" r="3.2" fill="#e0f2fe" fill-opacity="0.82"/>
+  <circle cx="70" cy="70.5" r="1.6" fill="#fcd34d" fill-opacity="0.65"/>
+</svg>

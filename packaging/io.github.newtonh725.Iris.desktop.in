@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Iris
+GenericName=RAW Photo Viewer
+Comment=Visualizzatore RAW istantaneo e strumento di culling per GNOME
+Exec=@BIN_PATH@ %F
+Icon=io.github.newtonh725.Iris
+Terminal=false
+Type=Application
+Categories=Graphics;Photography;Viewer;GTK;
+StartupNotify=true
+StartupWMClass=io.github.newtonh725.Iris
+MimeType=image/x-fuji-raf;image/x-adobe-dng;image/x-sony-arw;image/x-nikon-nef;image/x-canon-cr2;image/x-canon-cr3;image/x-olympus-orf;image/x-panasonic-rw2;image/x-pentax-pef;image/x-samsung-srw;image/x-dcraw;image/jpeg;image/png;image/webp;

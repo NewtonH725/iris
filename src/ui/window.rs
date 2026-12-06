@@ -11,6 +11,7 @@ use gtk4::{gdk, gio, glib};
 use libadwaita as adw;
 
 use crate::core::cache::ImageCache;
+use crate::core::config::AppConfig;
 use crate::core::culling::{
     copy_to_selected, move_to_selected, restore_from_trash, trash_asset, undo_selected_transfer,
     UndoAction, UndoManager,
@@ -24,7 +25,8 @@ use crate::ui::exif_panel::{apply_kind_badge, format_exif_pill, ExifPanel};
 use crate::ui::filmstrip::IrisFilmstrip;
 use crate::ui::grid_view::IrisGridView;
 use crate::ui::photo_object::PhotoObject;
-use crate::ui::update_dialog::spawn_update_check;
+use crate::ui::shortcuts_dialog::show_shortcuts_dialog;
+use crate::ui::update_dialog::{spawn_manual_update_check, spawn_update_check};
 
 const SPINNER_DELAY_MS: u64 = 120;
 const FULLSCREEN_HIDE_MS: u64 = 2000;
@@ -172,8 +174,12 @@ mod imp {
             self.parent_constructed();
             let obj = self.obj();
             obj.set_title(Some("Iris"));
-            obj.set_default_size(1360, 860);
-            obj.build_ui();
+            let cfg = AppConfig::load_or_default();
+            obj.set_default_size(cfg.window_width.max(640), cfg.window_height.max(480));
+            if cfg.is_maximized {
+                obj.maximize();
+            }
+            obj.build_ui(&cfg);
         }
     }
 
@@ -198,8 +204,11 @@ impl IrisWindow {
             win.open_path(path);
         }
 
-        if let Some(toasts) = win.imp().state.borrow().toast_overlay.clone() {
-            spawn_update_check(win.upcast_ref::<adw::ApplicationWindow>(), &toasts);
+        let cfg = AppConfig::load_or_default();
+        if cfg.check_updates_on_startup {
+            if let Some(toasts) = win.imp().state.borrow().toast_overlay.clone() {
+                spawn_update_check(win.upcast_ref::<adw::ApplicationWindow>(), &toasts);
+            }
         }
 
         win
@@ -252,7 +261,7 @@ impl IrisWindow {
         });
     }
 
-    fn build_ui(&self) {
+    fn build_ui(&self, cfg: &AppConfig) {
         let (decode_tx, decode_rx) = async_channel::unbounded::<DecodeMsg>();
         let (selection, cache) = {
             let mut st = self.imp().state.borrow_mut();
@@ -398,6 +407,10 @@ impl IrisWindow {
                 }
             },
         ));
+        grid_view.set_thumb_size(cfg.grid_thumb_size as i32);
+        if cfg.filmstrip_open {
+            filmstrip.set_revealed(true);
+        }
 
         let stack = gtk::Stack::new();
         stack.set_transition_type(gtk::StackTransitionType::Crossfade);
@@ -463,6 +476,7 @@ impl IrisWindow {
 
         let filmstrip_toggle_btn = gtk::ToggleButton::new();
         filmstrip_toggle_btn.set_icon_name("view-continuous-symbolic");
+        filmstrip_toggle_btn.set_active(cfg.filmstrip_open);
         filmstrip_toggle_btn.set_tooltip_text(Some("Filmstrip in basso (B)"));
         let win_weak = self.downgrade();
         filmstrip_toggle_btn.connect_toggled(move |btn| {
@@ -484,7 +498,7 @@ impl IrisWindow {
         });
 
         let thumb_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 140.0, 320.0, 10.0);
-        thumb_scale.set_value(210.0);
+        thumb_scale.set_value((cfg.grid_thumb_size as f64).clamp(140.0, 320.0));
         thumb_scale.set_width_request(95);
         thumb_scale.set_draw_value(false);
         thumb_scale.set_tooltip_text(Some("Dimensione miniature (Ctrl +/-)"));
@@ -500,7 +514,9 @@ impl IrisWindow {
 
         let (filter_menu_btn, filter_btn_label) = self.build_filter_menu();
         let batch_menu_btn = self.build_batch_menu();
+        let app_menu_btn = self.build_app_menu();
 
+        header_bar.pack_end(&app_menu_btn);
         header_bar.pack_end(&fullscreen_btn);
         header_bar.pack_end(&sidebar_btn);
         header_bar.pack_end(&batch_menu_btn);
@@ -517,7 +533,7 @@ impl IrisWindow {
         let exif_panel = Rc::new(ExifPanel::new());
         let split_view = adw::OverlaySplitView::builder()
             .sidebar_position(gtk::PackType::End)
-            .show_sidebar(false)
+            .show_sidebar(cfg.exif_panel_open)
             .content(&content_overlay)
             .sidebar(exif_panel.widget())
             .build();
@@ -571,6 +587,114 @@ impl IrisWindow {
         self.setup_shortcuts();
         self.setup_drop_target();
         self.setup_fullscreen_motion();
+        self.setup_close_persistence();
+    }
+
+    fn build_app_menu(&self) -> gtk::MenuButton {
+        let popover = gtk::Popover::new();
+        let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        vbox.set_margin_top(6);
+        vbox.set_margin_bottom(6);
+        vbox.set_margin_start(6);
+        vbox.set_margin_end(6);
+
+        let shortcuts_btn = gtk::Button::with_label("Scorciatoie da tastiera");
+        shortcuts_btn.add_css_class("flat");
+        let win_weak = self.downgrade();
+        let pop_weak = popover.downgrade();
+        shortcuts_btn.connect_clicked(move |_| {
+            if let Some(p) = pop_weak.upgrade() {
+                p.popdown();
+            }
+            if let Some(win) = win_weak.upgrade() {
+                show_shortcuts_dialog(win.upcast_ref::<adw::ApplicationWindow>());
+            }
+        });
+
+        let update_btn = gtk::Button::with_label("Controlla aggiornamenti");
+        update_btn.add_css_class("flat");
+        let win_weak = self.downgrade();
+        let pop_weak = popover.downgrade();
+        update_btn.connect_clicked(move |_| {
+            if let Some(p) = pop_weak.upgrade() {
+                p.popdown();
+            }
+            if let Some(win) = win_weak.upgrade() {
+                if let Some(toasts) = win.imp().state.borrow().toast_overlay.clone() {
+                    spawn_manual_update_check(win.upcast_ref::<adw::ApplicationWindow>(), &toasts);
+                }
+            }
+        });
+
+        let about_btn = gtk::Button::with_label("Informazioni su Iris");
+        about_btn.add_css_class("flat");
+        let win_weak = self.downgrade();
+        let pop_weak = popover.downgrade();
+        about_btn.connect_clicked(move |_| {
+            if let Some(p) = pop_weak.upgrade() {
+                p.popdown();
+            }
+            if let Some(win) = win_weak.upgrade() {
+                win.show_about_dialog();
+            }
+        });
+
+        vbox.append(&shortcuts_btn);
+        vbox.append(&update_btn);
+        vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        vbox.append(&about_btn);
+
+        popover.set_child(Some(&vbox));
+        gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .popover(&popover)
+            .tooltip_text("Menu applicazione")
+            .build()
+    }
+
+    fn show_about_dialog(&self) {
+        let about = adw::AboutDialog::builder()
+            .application_name("Iris")
+            .application_icon("io.github.newtonh725.Iris")
+            .version(env!("CARGO_PKG_VERSION"))
+            .website("https://github.com/NewtonH725/iris")
+            .issue_url("https://github.com/NewtonH725/iris/issues")
+            .license_type(gtk::License::Gpl30)
+            .comments("Visualizzatore RAW nativo GNOME e strumento di culling ad alte prestazioni.")
+            .build();
+        about.present(Some(self));
+    }
+
+    fn setup_close_persistence(&self) {
+        self.connect_close_request(|win| {
+            let mut cfg = AppConfig::load_or_default();
+            cfg.is_maximized = win.is_maximized();
+            if !cfg.is_maximized {
+                let (w, h) = win.default_size();
+                if w > 0 && h > 0 {
+                    cfg.window_width = w;
+                    cfg.window_height = h;
+                }
+            }
+            let st = win.imp().state.borrow();
+            cfg.exif_panel_open = st
+                .split_view
+                .as_ref()
+                .map(|s| s.shows_sidebar())
+                .unwrap_or(false);
+            cfg.filmstrip_open = st
+                .filmstrip
+                .as_ref()
+                .map(|f| f.is_revealed())
+                .unwrap_or(false);
+            cfg.grid_thumb_size = st
+                .grid_view
+                .as_ref()
+                .map(|g| g.thumb_size() as u32)
+                .unwrap_or(210);
+            let _ = cfg.save();
+            glib::Propagation::Proceed
+        });
     }
 
     fn build_filter_menu(&self) -> (gtk::MenuButton, gtk::Label) {
@@ -1698,6 +1822,10 @@ impl IrisWindow {
                 }
                 gdk::Key::F11 | gdk::Key::f | gdk::Key::F => {
                     win.toggle_fullscreen();
+                    glib::Propagation::Stop
+                }
+                gdk::Key::question => {
+                    show_shortcuts_dialog(win.upcast_ref::<adw::ApplicationWindow>());
                     glib::Propagation::Stop
                 }
                 gdk::Key::Escape => {

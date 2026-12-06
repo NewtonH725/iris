@@ -46,3 +46,8 @@ Fornire un motore Rust ad alte prestazioni (headless e verificabile da CLI) per 
   - Virtualizzazione reale in `SignalListItemFactory` con disconnessione dei signal handler in `unbind`.
 - **Scorciatoie Culling**: `G` (Griglia/Singola), `B` (Filmstrip), `P` (Picked), `X` (Rejected), `U` (Unflag), `0`–`5` (Stelle), `Canc` (Cestino), `Shift+C` / `Shift+M` (Copia/Sposta in `Selezionate/`), `Ctrl+Z` (Undo), `Ctrl +/-` (Dimensione miniature `140..320 px`).
 
+## Preferenze Utente & Packaging GNOME (Fase 4)
+- **Preferenze (`src/core/config.rs`)**: `AppConfig` salvato atomicamente in `~/.config/iris/config.json` (`window_width`, `window_height`, `is_maximized`, `exif_panel_open`, `filmstrip_open`, `grid_thumb_size`, `check_updates_on_startup`).
+- **Menu & Dialoghi (`shortcuts_dialog.rs`, `window.rs`)**: `ShortcutsDialog` (`adw::Dialog` + `adw::PreferencesPage` + `gtk::ShortcutLabel`), `Controlla aggiornamenti` interattivo e `adw::AboutDialog` (`GPL-3.0`).
+- **Icone & Desktop (`packaging/`)**: `io.github.newtonh725.Iris.svg` + `-symbolic.svg` + `.desktop.in` con `StartupWMClass=io.github.newtonh725.Iris` e fallback `IconTheme` embedded per esecuzione da sviluppo (`cargo run`).
+

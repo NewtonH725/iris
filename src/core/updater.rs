@@ -168,15 +168,48 @@ where
     }
 
     progress_cb(0.88, "Estrazione binario...");
-    let extracted_bin = extract_binary_from_tar_gz(&archive_path, staging_dir)?;
-    let mut perms = fs::metadata(&extracted_bin)?.permissions();
+    let extracted = extract_release_assets_from_tar_gz(&archive_path, staging_dir)?;
+    let mut perms = fs::metadata(&extracted.binary)?.permissions();
     perms.set_mode(0o755);
-    fs::set_permissions(&extracted_bin, perms)?;
+    fs::set_permissions(&extracted.binary, perms)?;
 
     progress_cb(0.96, "Sostituzione atomica eseguibile...");
-    fs::rename(&extracted_bin, target_exe)?;
+    fs::rename(&extracted.binary, target_exe)?;
+    install_extracted_icons_if_local(&extracted);
     progress_cb(1.0, "Aggiornamento installato.");
     Ok(())
+}
+
+struct ExtractedReleaseAssets {
+    binary: PathBuf,
+    icon_scalable: Option<PathBuf>,
+    icon_symbolic: Option<PathBuf>,
+}
+
+fn install_extracted_icons_if_local(extracted: &ExtractedReleaseAssets) {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    let data_base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local").join("share"));
+
+    let scalable_dir = data_base.join("icons/hicolor/scalable/apps");
+    if let Some(ref src) = extracted.icon_scalable {
+        if scalable_dir.is_dir() {
+            let _ = fs::rename(src, scalable_dir.join("io.github.newtonh725.Iris.svg"));
+        }
+    }
+    let symbolic_dir = data_base.join("icons/hicolor/symbolic/apps");
+    if let Some(ref src) = extracted.icon_symbolic {
+        if symbolic_dir.is_dir() {
+            let _ = fs::rename(
+                src,
+                symbolic_dir.join("io.github.newtonh725.Iris-symbolic.svg"),
+            );
+        }
+    }
 }
 
 fn download_to_file(url: &str, dest: &Path) -> IrisResult<()> {
@@ -226,28 +259,51 @@ pub fn compute_file_sha256(path: &Path) -> IrisResult<String> {
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn extract_binary_from_tar_gz(archive_path: &Path, staging_dir: &Path) -> IrisResult<PathBuf> {
+fn extract_release_assets_from_tar_gz(
+    archive_path: &Path,
+    staging_dir: &Path,
+) -> IrisResult<ExtractedReleaseAssets> {
     let file = File::open(archive_path)?;
     let gz = GzDecoder::new(file);
     let mut archive = Archive::new(gz);
 
     let mut extracted_bin: Option<PathBuf> = None;
+    let mut icon_scalable: Option<PathBuf> = None;
+    let mut icon_symbolic: Option<PathBuf> = None;
 
     for entry_res in archive.entries()? {
         let mut entry = entry_res?;
         let entry_path = entry.path()?.into_owned();
         if let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) {
-            if name == "iris" {
-                let out_path = staging_dir.join("iris.new");
-                entry.unpack(&out_path)?;
-                extracted_bin = Some(out_path);
-                break;
+            match name {
+                "iris" => {
+                    let out_path = staging_dir.join("iris.new");
+                    entry.unpack(&out_path)?;
+                    extracted_bin = Some(out_path);
+                }
+                "io.github.newtonh725.Iris.svg" => {
+                    let out_path = staging_dir.join("io.github.newtonh725.Iris.svg.new");
+                    entry.unpack(&out_path)?;
+                    icon_scalable = Some(out_path);
+                }
+                "io.github.newtonh725.Iris-symbolic.svg" => {
+                    let out_path = staging_dir.join("io.github.newtonh725.Iris-symbolic.svg.new");
+                    entry.unpack(&out_path)?;
+                    icon_symbolic = Some(out_path);
+                }
+                _ => {}
             }
         }
     }
 
-    extracted_bin.ok_or_else(|| {
+    let binary = extracted_bin.ok_or_else(|| {
         IrisError::Updater("Release archive does not contain 'iris' binary".to_string())
+    })?;
+
+    Ok(ExtractedReleaseAssets {
+        binary,
+        icon_scalable,
+        icon_symbolic,
     })
 }
 
@@ -304,5 +360,53 @@ mod tests {
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         assert!(parse_sha256_file("not-a-sha").is_err());
+    }
+
+    #[test]
+    fn test_extract_release_archive_layout() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use tar::Builder;
+
+        let dir = std::env::temp_dir().join("iris_updater_archive_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let tar_path = dir.join(ASSET_NAME);
+
+        {
+            let f = File::create(&tar_path).expect("create tar.gz");
+            let gz = GzEncoder::new(f, Compression::default());
+            let mut builder = Builder::new(gz);
+
+            let bin_bytes = b"fake-elf-binary";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bin_bytes.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "iris", &bin_bytes[..])
+                .expect("append bin");
+
+            let svg_bytes = b"<svg/>";
+            let mut header_svg = tar::Header::new_gnu();
+            header_svg.set_size(svg_bytes.len() as u64);
+            header_svg.set_mode(0o644);
+            header_svg.set_cksum();
+            builder
+                .append_data(
+                    &mut header_svg,
+                    "io.github.newtonh725.Iris.svg",
+                    &svg_bytes[..],
+                )
+                .expect("append svg");
+
+            builder.finish().expect("finish tar");
+        }
+
+        let extracted = extract_release_assets_from_tar_gz(&tar_path, &dir).expect("extract");
+        assert!(extracted.binary.exists());
+        assert!(extracted.icon_scalable.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

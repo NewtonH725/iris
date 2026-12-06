@@ -40,6 +40,50 @@ pub fn spawn_update_check(window: &adw::ApplicationWindow, toast_overlay: &adw::
     });
 }
 
+/// Interactive update check triggered from the application menu; always reports status via Toast or Dialog.
+pub fn spawn_manual_update_check(
+    window: &adw::ApplicationWindow,
+    toast_overlay: &adw::ToastOverlay,
+) {
+    let (tx, rx) = async_channel::bounded::<Result<Option<ReleaseInfo>, String>>(1);
+
+    std::thread::spawn(move || {
+        let res = check_for_updates().map_err(|e| e.to_string());
+        let _ = tx.send_blocking(res);
+    });
+
+    let win_weak = window.downgrade();
+    let toast_weak = toast_overlay.downgrade();
+
+    glib::spawn_future_local(async move {
+        match rx.recv().await {
+            Ok(Ok(Some(info))) => {
+                if let (Some(win), Some(toasts)) = (win_weak.upgrade(), toast_weak.upgrade()) {
+                    show_update_available_dialog(&win, &toasts, info);
+                }
+            }
+            Ok(Ok(None)) => {
+                if let Some(toasts) = toast_weak.upgrade() {
+                    let toast = adw::Toast::new(&format!(
+                        "Iris è aggiornato (v{})",
+                        env!("CARGO_PKG_VERSION")
+                    ));
+                    toast.set_timeout(4);
+                    toasts.add_toast(toast);
+                }
+            }
+            Ok(Err(err)) => {
+                if let Some(toasts) = toast_weak.upgrade() {
+                    let toast = adw::Toast::new(&format!("Controllo aggiornamenti fallito: {err}"));
+                    toast.set_timeout(5);
+                    toasts.add_toast(toast);
+                }
+            }
+            Err(_) => {}
+        }
+    });
+}
+
 fn show_update_available_dialog(
     window: &adw::ApplicationWindow,
     toast_overlay: &adw::ToastOverlay,
