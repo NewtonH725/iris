@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use gtk4 as gtk;
@@ -18,11 +19,12 @@ const MIN_CARD_SIZE: i32 = 140;
 const MAX_CARD_SIZE: i32 = 320;
 const DEFAULT_CARD_SIZE: i32 = 210;
 
-type HandlerMap = Rc<RefCell<HashMap<usize, (PhotoObject, Vec<glib::SignalHandlerId>)>>>;
+type HandlerMap =
+    Rc<RefCell<HashMap<usize, (PhotoObject, Vec<glib::SignalHandlerId>, Arc<AtomicBool>)>>>;
 
 struct ThumbMsg {
     asset_id: usize,
-    decoded: Arc<DecodedImage>,
+    decoded: Option<Arc<DecodedImage>>,
 }
 
 /// Virtualized grid view backed by `gtk::GridView` and `gtk::SignalListItemFactory`.
@@ -30,7 +32,7 @@ pub struct IrisGridView {
     scrolled: gtk::ScrolledWindow,
     grid_view: gtk::GridView,
     card_size: Rc<Cell<i32>>,
-    cards: Rc<RefCell<Vec<gtk::Box>>>,
+    cards: Rc<RefCell<Vec<glib::WeakRef<gtk::Box>>>>,
 }
 
 impl IrisGridView {
@@ -40,7 +42,7 @@ impl IrisGridView {
         on_activate: F,
     ) -> Self {
         let card_size = Rc::new(Cell::new(DEFAULT_CARD_SIZE));
-        let cards: Rc<RefCell<Vec<gtk::Box>>> = Rc::new(RefCell::new(Vec::new()));
+        let cards: Rc<RefCell<Vec<glib::WeakRef<gtk::Box>>>> = Rc::new(RefCell::new(Vec::new()));
         let active_objects: Rc<RefCell<HashMap<usize, PhotoObject>>> =
             Rc::new(RefCell::new(HashMap::new()));
         let pending_ids: Rc<RefCell<std::collections::HashSet<usize>>> =
@@ -55,14 +57,16 @@ impl IrisGridView {
         glib::spawn_future_local(async move {
             while let Ok(msg) = thumb_rx.recv().await {
                 pending_for_rx.borrow_mut().remove(&msg.asset_id);
-                cache_for_rx.insert_thumbnail(
-                    msg.asset_id,
-                    THUMB_DECODE_EDGE,
-                    Arc::clone(&msg.decoded),
-                );
-                if let Some(photo_obj) = active_for_rx.borrow().get(&msg.asset_id) {
-                    let tex = texture_from_decoded(&msg.decoded);
-                    photo_obj.set_thumbnail(&tex);
+                if let Some(decoded) = msg.decoded {
+                    cache_for_rx.insert_thumbnail(
+                        msg.asset_id,
+                        THUMB_DECODE_EDGE,
+                        Arc::clone(&decoded),
+                    );
+                    if let Some(photo_obj) = active_for_rx.borrow().get(&msg.asset_id) {
+                        let tex = texture_from_decoded(&decoded);
+                        photo_obj.set_thumbnail(&tex);
+                    }
                 }
             }
         });
@@ -129,7 +133,7 @@ impl IrisGridView {
             card.append(&overlay);
             card.append(&footer);
 
-            cards_setup.borrow_mut().push(card.clone());
+            cards_setup.borrow_mut().push(card.downgrade());
             list_item.set_child(Some(&card));
         });
 
@@ -188,6 +192,7 @@ impl IrisGridView {
 
             apply_culling_visuals(&card, &picture, &pick_dot, &stars_lbl, &photo_obj);
 
+            let cancel = Arc::new(AtomicBool::new(false));
             if let Some(tex) = photo_obj.thumbnail() {
                 picture.set_paintable(Some(&tex));
             } else if let Some(cached) = cache_bind.peek_thumbnail(asset_id, THUMB_DECODE_EDGE) {
@@ -199,14 +204,22 @@ impl IrisGridView {
                 if pending_bind.borrow_mut().insert(asset_id) {
                     if let Some(asset) = photo_obj.asset() {
                         let tx = tx_bind.clone();
+                        let cancel_bg = Arc::clone(&cancel);
                         rayon::spawn(move || {
-                            if let Ok(decoded) = decode_thumbnail(&asset, THUMB_DECODE_EDGE) {
+                            if cancel_bg.load(Ordering::Relaxed) {
                                 let _ = tx.send_blocking(ThumbMsg {
                                     asset_id,
-                                    decoded: Arc::new(decoded),
+                                    decoded: None,
                                 });
+                                return;
                             }
+                            let decoded = decode_thumbnail(&asset, THUMB_DECODE_EDGE)
+                                .ok()
+                                .map(Arc::new);
+                            let _ = tx.send_blocking(ThumbMsg { asset_id, decoded });
                         });
+                    } else {
+                        pending_bind.borrow_mut().remove(&asset_id);
                     }
                 }
             }
@@ -238,7 +251,7 @@ impl IrisGridView {
             let key = list_item.as_ptr() as usize;
             handlers_bind
                 .borrow_mut()
-                .insert(key, (photo_obj, vec![h1, h2, h3]));
+                .insert(key, (photo_obj, vec![h1, h2, h3], cancel));
         });
 
         let active_unbind = Rc::clone(&active_objects);
@@ -248,7 +261,8 @@ impl IrisGridView {
                 return;
             };
             let key = list_item.as_ptr() as usize;
-            if let Some((po, ids)) = handlers_unbind.borrow_mut().remove(&key) {
+            if let Some((po, ids, cancel)) = handlers_unbind.borrow_mut().remove(&key) {
+                cancel.store(true, Ordering::Relaxed);
                 for id in ids {
                     po.disconnect(id);
                 }
@@ -268,6 +282,7 @@ impl IrisGridView {
         grid_view.set_max_columns(12);
         grid_view.set_single_click_activate(false);
         grid_view.add_css_class("iris-canvas-bg");
+        grid_view.add_css_class("iris-grid-view");
 
         grid_view.connect_activate(move |_, pos| {
             on_activate(pos);
@@ -301,9 +316,14 @@ impl IrisGridView {
     pub fn set_thumb_size(&self, px: i32) {
         let clamped = px.clamp(MIN_CARD_SIZE, MAX_CARD_SIZE);
         self.card_size.set(clamped);
-        for card in self.cards.borrow().iter() {
-            card.set_size_request(clamped, clamped + 26);
-        }
+        self.cards.borrow_mut().retain(|weak| {
+            if let Some(card) = weak.upgrade() {
+                card.set_size_request(clamped, clamped + 26);
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub fn thumb_size(&self) -> i32 {

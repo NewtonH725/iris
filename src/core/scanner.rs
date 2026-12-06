@@ -2,10 +2,13 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::UNIX_EPOCH;
 
 use crate::core::types::{AssetKind, IrisError, IrisResult, PhotoAsset};
 use crate::core::xmp::read_xmp;
+
+static NEXT_ASSET_ID: AtomicUsize = AtomicUsize::new(1);
 
 const RAW_EXTENSIONS: &[&str] = &[
     "raf", "dng", "arw", "nef", "cr2", "cr3", "orf", "rw2", "pef", "srw", "rwl", "3fr",
@@ -92,6 +95,19 @@ pub fn scan_path(target: &Path, sort_order: SortOrder) -> IrisResult<ScanResult>
         let key = stem.to_ascii_lowercase();
 
         if ext == "xmp" {
+            let inner_path = Path::new(&stem);
+            if let (Some(inner_ext), Some(inner_stem)) = (
+                inner_path.extension().and_then(|e| e.to_str()),
+                inner_path.file_stem().and_then(|s| s.to_str()),
+            ) {
+                if !inner_stem.is_empty()
+                    && (is_raw_extension(inner_ext) || is_standard_extension(inner_ext))
+                {
+                    let base_key = inner_stem.to_ascii_lowercase();
+                    xmp_sidecars.entry(base_key).or_insert(path);
+                    continue;
+                }
+            }
             xmp_sidecars.insert(key, path);
             continue;
         }
@@ -197,8 +213,8 @@ pub fn scan_path(target: &Path, sort_order: SortOrder) -> IrisResult<ScanResult>
         }
     }
 
-    for (idx, asset) in assets.iter_mut().enumerate() {
-        asset.id = idx;
+    for asset in &mut assets {
+        asset.id = NEXT_ASSET_ID.fetch_add(1, AtomicOrdering::Relaxed);
     }
 
     let selected_index = target_file.and_then(|tf| {
@@ -322,6 +338,38 @@ mod tests {
         assert_eq!(res.selected_index, Some(1));
         assert_eq!(res.assets[2].stem, "DSCF0010");
         assert_eq!(res.assets[2].kind, AssetKind::RawOnly);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_darktable_double_extension_xmp_sidecar() {
+        use crate::core::types::PickFlag;
+
+        let dir = make_temp_dir("darktable_xmp");
+        fs::write(dir.join("DSCF0005.RAF"), b"raw5").expect("write raf");
+        fs::write(
+            dir.join("DSCF0005.RAF.xmp"),
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+    xmlns:digiKam="http://www.digikam.org/ns/1.0/"
+    xmp:Rating="4"
+    digiKam:PickLabel="3"/>
+ </rdf:RDF>
+</x:xmpmeta>"#,
+        )
+        .expect("write darktable xmp");
+
+        let res = scan_path(&dir, SortOrder::NaturalName).expect("scan");
+        assert_eq!(res.assets.len(), 1);
+        assert_eq!(
+            res.assets[0].xmp_path.as_deref(),
+            Some(dir.join("DSCF0005.RAF.xmp").as_path())
+        );
+        assert_eq!(res.assets[0].culling.rating, 4);
+        assert_eq!(res.assets[0].culling.pick, PickFlag::Picked);
 
         let _ = fs::remove_dir_all(&dir);
     }

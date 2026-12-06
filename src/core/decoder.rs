@@ -12,13 +12,11 @@ use crate::core::exif_reader::{read_exif_from_jpeg_bytes, read_exif_from_path};
 use crate::core::histogram::compute_histogram;
 use crate::core::libraw_ffi::{extract_preview_or_fallback, LibRawImageOutput};
 use crate::core::raf_fastpath::extract_raf_embedded_jpeg;
-use crate::core::types::{AssetKind, DecodedImage, ExifInfo, IrisError, IrisResult, PhotoAsset};
+use crate::core::types::{
+    AssetKind, DecodedImage, ExifInfo, IrisError, IrisResult, PhotoAsset, RgbHistogram,
+};
 
-/// Decodes the full preview for a `PhotoAsset` following the priority chain:
-/// 1. `jpg_path` for `RawPlusJpg` / `JpgOnly`
-/// 2. `.RAF` fast-path for Fujifilm `.RAF` files (with fallback to `libraw_r`)
-/// 3. `libraw_r` FFI for all other RAW files
-pub fn decode_full_preview(asset: &PhotoAsset) -> IrisResult<DecodedImage> {
+fn decode_full_rgba(asset: &PhotoAsset) -> IrisResult<(u32, u32, Vec<u8>, ExifInfo, String)> {
     let (width, height, rgba_raw, exif, source_label) = match asset.kind {
         AssetKind::JpgOnly | AssetKind::RawPlusJpg => {
             if let Some(jpg_path) = &asset.jpg_path {
@@ -40,6 +38,15 @@ pub fn decode_full_preview(asset: &PhotoAsset) -> IrisResult<DecodedImage> {
 
     let (rot_w, rot_h, rotated_rgba) =
         apply_exif_orientation(width, height, rgba_raw, exif.orientation);
+    Ok((rot_w, rot_h, rotated_rgba, exif, source_label))
+}
+
+/// Decodes the full preview for a `PhotoAsset` following the priority chain:
+/// 1. `jpg_path` for `RawPlusJpg` / `JpgOnly`
+/// 2. `.RAF` fast-path for Fujifilm `.RAF` files (with fallback to `libraw_r`)
+/// 3. `libraw_r` FFI for all other RAW files
+pub fn decode_full_preview(asset: &PhotoAsset) -> IrisResult<DecodedImage> {
+    let (rot_w, rot_h, rotated_rgba, exif, source_label) = decode_full_rgba(asset)?;
     let histogram = compute_histogram(&rotated_rgba);
 
     Ok(DecodedImage {
@@ -54,23 +61,25 @@ pub fn decode_full_preview(asset: &PhotoAsset) -> IrisResult<DecodedImage> {
 
 /// Decodes a sharp thumbnail bounded by `max_edge` using SIMD `fast_image_resize`.
 pub fn decode_thumbnail(asset: &PhotoAsset, max_edge: u32) -> IrisResult<DecodedImage> {
-    let full = decode_full_preview(asset)?;
-    let max_dim = full.width.max(full.height);
+    let (full_w, full_h, full_rgba, exif, source_label) = decode_full_rgba(asset)?;
+    let max_dim = full_w.max(full_h);
     if max_edge == 0 || max_dim <= max_edge {
-        return Ok(full);
+        return Ok(DecodedImage {
+            width: full_w,
+            height: full_h,
+            rgba_bytes: Arc::new(full_rgba),
+            exif,
+            histogram: RgbHistogram::default(),
+            source_label: format!("{source_label} (thumb)"),
+        });
     }
 
     let scale = max_edge as f32 / max_dim as f32;
-    let dst_w = ((full.width as f32 * scale).round() as u32).max(1);
-    let dst_h = ((full.height as f32 * scale).round() as u32).max(1);
+    let dst_w = ((full_w as f32 * scale).round() as u32).max(1);
+    let dst_h = ((full_h as f32 * scale).round() as u32).max(1);
 
-    let src_img = Image::from_vec_u8(
-        full.width,
-        full.height,
-        (*full.rgba_bytes).clone(),
-        PixelType::U8x4,
-    )
-    .map_err(|e| IrisError::Resize(e.to_string()))?;
+    let src_img = Image::from_vec_u8(full_w, full_h, full_rgba, PixelType::U8x4)
+        .map_err(|e| IrisError::Resize(e.to_string()))?;
 
     let mut dst_img = Image::new(dst_w, dst_h, PixelType::U8x4);
     let mut resizer = Resizer::new();
@@ -82,15 +91,14 @@ pub fn decode_thumbnail(asset: &PhotoAsset, max_edge: u32) -> IrisResult<Decoded
         .map_err(|e| IrisError::Resize(e.to_string()))?;
 
     let resized_bytes = dst_img.into_vec();
-    let histogram = compute_histogram(&resized_bytes);
 
     Ok(DecodedImage {
         width: dst_w,
         height: dst_h,
         rgba_bytes: Arc::new(resized_bytes),
-        exif: full.exif,
-        histogram,
-        source_label: format!("{} (thumb)", full.source_label),
+        exif,
+        histogram: RgbHistogram::default(),
+        source_label: format!("{source_label} (thumb)"),
     })
 }
 

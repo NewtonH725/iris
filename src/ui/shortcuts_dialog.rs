@@ -19,7 +19,7 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
 
     // 2. Zoom & View
     let view_group = adw::PreferencesGroup::builder()
-        .title("Zoom & Vista")
+        .title("Zoom &amp; Vista")
         .build();
     add_shortcut_row(&view_group, "Alterna Vista Griglia / Singola", "g");
     add_shortcut_row(&view_group, "Mostra / nascondi Filmstrip", "b");
@@ -36,7 +36,7 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
 
     // 3. Culling & Selezionate
     let cull_group = adw::PreferencesGroup::builder()
-        .title("Culling & Selezionate")
+        .title("Culling &amp; Selezionate")
         .build();
     add_shortcut_row(&cull_group, "Segna come Picked", "p");
     add_shortcut_row(&cull_group, "Segna come Scartata", "x");
@@ -64,7 +64,10 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
 }
 
 fn add_shortcut_row(group: &adw::PreferencesGroup, title: &str, accel: &str) {
-    let row = adw::ActionRow::builder().title(title).build();
+    let row = adw::ActionRow::builder()
+        .title(title)
+        .use_markup(false)
+        .build();
     let shortcut = gtk::ShortcutLabel::new(accel);
     shortcut.set_valign(gtk::Align::Center);
     row.add_suffix(&shortcut);

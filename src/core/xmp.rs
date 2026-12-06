@@ -23,22 +23,14 @@ pub fn parse_xmp_str(content: &str) -> IrisResult<CullingMetadata> {
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+            Ok(Event::Start(e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                for attr in e.attributes().flatten() {
-                    let key = String::from_utf8_lossy(attr.key.as_ref());
-                    let val = String::from_utf8_lossy(&attr.value);
-                    if key == "xmp:Rating" {
-                        if let Ok(r) = val.trim().parse::<i32>() {
-                            meta.rating = r.clamp(0, 5) as u8;
-                        }
-                    } else if key == "digiKam:PickLabel" {
-                        if let Ok(p) = val.trim().parse::<u8>() {
-                            meta.pick = PickFlag::from_u8(p);
-                        }
-                    }
-                }
+                read_xmp_attrs(&e, &mut meta);
                 current_tag = Some(name);
+            }
+            Ok(Event::Empty(e)) => {
+                read_xmp_attrs(&e, &mut meta);
+                current_tag = None;
             }
             Ok(Event::Text(e)) => {
                 if let Some(ref tag) = current_tag {
@@ -67,6 +59,22 @@ pub fn parse_xmp_str(content: &str) -> IrisResult<CullingMetadata> {
     }
 
     Ok(meta)
+}
+
+fn read_xmp_attrs(e: &quick_xml::events::BytesStart<'_>, meta: &mut CullingMetadata) {
+    for attr in e.attributes().flatten() {
+        let key = String::from_utf8_lossy(attr.key.as_ref());
+        let val = String::from_utf8_lossy(&attr.value);
+        if key == "xmp:Rating" {
+            if let Ok(r) = val.trim().parse::<i32>() {
+                meta.rating = r.clamp(0, 5) as u8;
+            }
+        } else if key == "digiKam:PickLabel" {
+            if let Ok(p) = val.trim().parse::<u8>() {
+                meta.pick = PickFlag::from_u8(p);
+            }
+        }
+    }
 }
 
 /// Non-destructively writes `xmp:Rating` and `digiKam:PickLabel` to the asset's `.xmp` sidecar
@@ -136,6 +144,10 @@ fn update_existing_xmp_xml(xml: &str, meta: CullingMetadata) -> IrisResult<Strin
 
     let mut out = xml.to_string();
 
+    // Ensure xmlns:xmp is present before adding/updating xmp:Rating
+    if !out.contains("xmlns:xmp=") {
+        out = inject_rdf_description_attr(&out, "xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"")?;
+    }
     // Update or inject xmp:Rating
     out = upsert_xmp_field(&out, "xmp:Rating", &rating.to_string())?;
     // Ensure xmlns:digiKam is present if we are adding digiKam:PickLabel
@@ -296,6 +308,48 @@ mod tests {
 
         let parsed = read_xmp(&xmp_path).expect("parse updated");
         assert_eq!(parsed, new_meta);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_xmp_empty_tag_and_missing_xmp_ns() {
+        let dir = make_temp_dir("empty_and_ns");
+        let xmp_path = dir.join("DSCF0099.xmp");
+        let original = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:darktable="http://darktable.sf.net/">
+   <xmp:Rating/>5
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>"#;
+        fs::write(&xmp_path, original).expect("write xmp");
+
+        // Self-closing <xmp:Rating/> must not leak into subsequent Text("5")
+        let initial = read_xmp(&xmp_path).expect("read initial");
+        assert_eq!(initial.rating, 0);
+
+        let asset = PhotoAsset {
+            id: 0,
+            stem: "DSCF0099".to_string(),
+            raw_path: Some(dir.join("DSCF0099.RAF")),
+            jpg_path: None,
+            xmp_path: Some(xmp_path.clone()),
+            kind: AssetKind::RawOnly,
+            file_size_bytes: 0,
+            modified_ts: 0,
+            culling: CullingMetadata::default(),
+        };
+        let meta = CullingMetadata {
+            rating: 3,
+            pick: PickFlag::Picked,
+        };
+        write_xmp_atomic(&asset, meta).expect("write");
+
+        let updated = fs::read_to_string(&xmp_path).expect("read");
+        assert!(updated.contains("xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\""));
+        assert!(updated.contains("xmlns:digiKam=\"http://www.digikam.org/ns/1.0/\""));
+        assert_eq!(read_xmp(&xmp_path).expect("re-read"), meta);
 
         let _ = fs::remove_dir_all(&dir);
     }

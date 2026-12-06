@@ -71,6 +71,7 @@ struct WindowState {
     undo: UndoManager,
     cache: Arc<ImageCache>,
     decode_tx: async_channel::Sender<DecodeMsg>,
+    active_decode_asset_id: Option<usize>,
     spinner_timer: Option<glib::SourceId>,
     fullscreen_timer: Option<glib::SourceId>,
     pill_enabled: bool,
@@ -120,6 +121,7 @@ impl Default for WindowState {
             undo: UndoManager::new(),
             cache: Arc::new(ImageCache::with_defaults()),
             decode_tx,
+            active_decode_asset_id: None,
             spinner_timer: None,
             fullscreen_timer: None,
             pill_enabled: true,
@@ -237,21 +239,34 @@ impl IrisWindow {
                     let objects: Vec<PhotoObject> =
                         scan.assets.iter().map(PhotoObject::from_asset).collect();
 
-                    let (store, selection, stack) = {
+                    let (store, selection, stack, canvas) = {
                         let mut st = win.imp().state.borrow_mut();
                         st.folder = Some(scan.directory);
                         st.undo.clear();
-                        st.store.remove_all();
-                        st.store.extend_from_slice(&objects);
-                        (st.store.clone(), st.selection.clone(), st.stack.clone())
+                        st.cache.clear();
+                        st.active_decode_asset_id = None;
+                        (
+                            st.store.clone(),
+                            st.selection.clone(),
+                            st.stack.clone(),
+                            st.canvas.clone(),
+                        )
                     };
-                    let _ = store;
+
+                    store.remove_all();
+                    store.extend_from_slice(&objects);
 
                     if let Some(st_widget) = stack {
                         st_widget.set_visible_child_name("single");
                     }
-                    selection.set_selected(start_idx);
-                    win.display_selected_asset();
+                    if selection.selected() != start_idx {
+                        selection.set_selected(start_idx);
+                    } else {
+                        win.display_selected_asset();
+                    }
+                    if let Some(c) = canvas {
+                        c.grab_focus();
+                    }
                 }
                 Ok(Err(e)) => {
                     win.show_toast(&format!("Impossibile aprire il percorso: {e}"));
@@ -279,24 +294,35 @@ impl IrisWindow {
         });
 
         // Empty state
-        let open_empty_btn = gtk::Button::builder()
-            .label("Apri cartella o foto")
-            .halign(gtk::Align::Center)
-            .build();
-        open_empty_btn.add_css_class("suggested-action");
-        open_empty_btn.add_css_class("pill");
+        let open_file_empty_btn = gtk::Button::builder().label("Apri foto").build();
+        open_file_empty_btn.add_css_class("suggested-action");
+        open_file_empty_btn.add_css_class("pill");
         let win_weak = self.downgrade();
-        open_empty_btn.connect_clicked(move |_| {
+        open_file_empty_btn.connect_clicked(move |_| {
             if let Some(win) = win_weak.upgrade() {
                 win.show_open_dialog();
             }
         });
 
+        let open_folder_empty_btn = gtk::Button::builder().label("Apri cartella").build();
+        open_folder_empty_btn.add_css_class("pill");
+        let win_weak = self.downgrade();
+        open_folder_empty_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                win.show_open_folder_dialog();
+            }
+        });
+
+        let empty_actions = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        empty_actions.set_halign(gtk::Align::Center);
+        empty_actions.append(&open_file_empty_btn);
+        empty_actions.append(&open_folder_empty_btn);
+
         let status_page = adw::StatusPage::builder()
             .title("Iris")
-            .description("Visualizzatore RAW nativo ad alte prestazioni.\nTrascina qui una foto o apri una cartella.")
+            .description("Visualizzatore RAW nativo ad alte prestazioni.\nTrascina qui una foto o apri un file o una cartella.")
             .icon_name("camera-photo-symbolic")
-            .child(&open_empty_btn)
+            .child(&empty_actions)
             .build();
         status_page.add_css_class("iris-canvas-bg");
 
@@ -598,6 +624,19 @@ impl IrisWindow {
         vbox.set_margin_start(6);
         vbox.set_margin_end(6);
 
+        let open_folder_btn = gtk::Button::with_label("Apri cartella…");
+        open_folder_btn.add_css_class("flat");
+        let win_weak = self.downgrade();
+        let pop_weak = popover.downgrade();
+        open_folder_btn.connect_clicked(move |_| {
+            if let Some(p) = pop_weak.upgrade() {
+                p.popdown();
+            }
+            if let Some(win) = win_weak.upgrade() {
+                win.show_open_folder_dialog();
+            }
+        });
+
         let shortcuts_btn = gtk::Button::with_label("Scorciatoie da tastiera");
         shortcuts_btn.add_css_class("flat");
         let win_weak = self.downgrade();
@@ -639,6 +678,8 @@ impl IrisWindow {
             }
         });
 
+        vbox.append(&open_folder_btn);
+        vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         vbox.append(&shortcuts_btn);
         vbox.append(&update_btn);
         vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -669,8 +710,8 @@ impl IrisWindow {
         self.connect_close_request(|win| {
             let mut cfg = AppConfig::load_or_default();
             cfg.is_maximized = win.is_maximized();
-            if !cfg.is_maximized {
-                let (w, h) = win.default_size();
+            if !cfg.is_maximized && !win.is_fullscreen() {
+                let (w, h) = (win.width(), win.height());
                 if w > 0 && h > 0 {
                     cfg.window_width = w;
                     cfg.window_height = h;
@@ -849,9 +890,30 @@ impl IrisWindow {
         };
 
         if pos == gtk::INVALID_LIST_POSITION || total == 0 {
-            let st = self.imp().state.borrow();
+            self.hide_spinner();
+            let mut st = self.imp().state.borrow_mut();
+            st.active_decode_asset_id = None;
+            if let Some(lbl) = &st.title_label {
+                lbl.set_text(if total_all == 0 {
+                    "Iris"
+                } else {
+                    "Nessuna foto per il filtro"
+                });
+            }
             if let Some(cnt) = &st.counter_label {
                 cnt.set_text(&format!("0 / {total_all}"));
+            }
+            if let Some(badge) = &st.kind_badge {
+                badge.set_visible(false);
+            }
+            if let Some(prev) = &st.prev_btn {
+                prev.set_visible(false);
+            }
+            if let Some(next) = &st.next_btn {
+                next.set_visible(false);
+            }
+            if let Some(zp) = &st.zoom_pill {
+                zp.set_visible(false);
             }
             if let Some(canvas) = &st.canvas {
                 canvas.clear();
@@ -887,10 +949,19 @@ impl IrisWindow {
         self.update_pill_culling(&photo_obj);
 
         if let Some(decoded) = cache.peek_full(asset.id) {
+            self.imp().state.borrow_mut().active_decode_asset_id = None;
             self.hide_spinner();
             self.apply_decoded(&asset, &decoded);
             self.prefetch_neighbors(pos, total);
             return;
+        }
+
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.active_decode_asset_id == Some(asset.id) {
+                return;
+            }
+            st.active_decode_asset_id = Some(asset.id);
         }
 
         let epoch = cache.advance_epoch();
@@ -970,6 +1041,7 @@ impl IrisWindow {
             return;
         }
 
+        self.imp().state.borrow_mut().active_decode_asset_id = None;
         self.hide_spinner();
 
         match msg.result {
@@ -1088,7 +1160,7 @@ impl IrisWindow {
     }
 
     fn set_grid_mode(&self, grid: bool) {
-        let (stack, thumb_scale, grid_btn, zoom_pill) = {
+        let (stack, thumb_scale, grid_btn, zoom_pill, grid_view, canvas) = {
             let mut st = self.imp().state.borrow_mut();
             if st.store.n_items() == 0 {
                 return;
@@ -1101,6 +1173,8 @@ impl IrisWindow {
                 st.thumb_scale.clone(),
                 st.grid_toggle_btn.clone(),
                 st.zoom_pill.clone(),
+                st.grid_view.clone(),
+                st.canvas.clone(),
             )
         };
         if let Some(s) = stack {
@@ -1117,16 +1191,28 @@ impl IrisWindow {
                 btn.set_active(grid);
             }
         }
+        if grid {
+            if let Some(gv) = grid_view {
+                gv.grid().grab_focus();
+            }
+        } else if let Some(c) = canvas {
+            c.grab_focus();
+        }
     }
 
     fn open_single_at(&self, pos: u32, from_grid: bool) {
-        {
+        let (selection, changed) = {
             let mut st = self.imp().state.borrow_mut();
             st.entered_single_from_grid = from_grid;
-            st.selection.set_selected(pos);
-        }
+            let changed = st.selection.selected() != pos;
+            (st.selection.clone(), changed)
+        };
         self.set_grid_mode(false);
-        self.display_selected_asset();
+        if changed {
+            selection.set_selected(pos);
+        } else {
+            self.display_selected_asset();
+        }
     }
 
     fn apply_culling_change(&self, mutator: impl FnOnce(CullingMetadata) -> CullingMetadata) {
@@ -1153,11 +1239,8 @@ impl IrisWindow {
 
         po.update_culling(next, None);
         self.update_pill_culling(&po);
-        self.imp()
-            .state
-            .borrow()
-            .filter
-            .changed(gtk::FilterChange::Different);
+        let filter = self.imp().state.borrow().filter.clone();
+        filter.changed(gtk::FilterChange::Different);
 
         self.persist_xmp_async(po, asset, next);
     }
@@ -1217,15 +1300,26 @@ impl IrisWindow {
         };
 
         // Remove immediately from ListStore for instant UI response
-        {
+        let (store, filter_model, selection) = {
             let st = self.imp().state.borrow();
-            st.store.remove(store_idx);
-            let new_count = st.filter_model.n_items();
-            if new_count > 0 {
-                st.selection.set_selected(pos.min(new_count - 1));
+            (
+                st.store.clone(),
+                st.filter_model.clone(),
+                st.selection.clone(),
+            )
+        };
+        store.remove(store_idx);
+        let new_count = filter_model.n_items();
+        if new_count > 0 {
+            let target = pos.min(new_count - 1);
+            if selection.selected() != target {
+                selection.set_selected(target);
+            } else {
+                self.display_selected_asset();
             }
+        } else {
+            self.display_selected_asset();
         }
-        self.display_selected_asset();
 
         let (tx, rx) = async_channel::bounded(1);
         let asset_clone = asset.clone();
@@ -1250,11 +1344,8 @@ impl IrisWindow {
                 }
                 Ok(Err(e)) => {
                     // Restore in store on failure
-                    win.imp()
-                        .state
-                        .borrow()
-                        .store
-                        .insert(store_idx, &PhotoObject::from_asset(&asset));
+                    let store = win.imp().state.borrow().store.clone();
+                    store.insert(store_idx, &PhotoObject::from_asset(&asset));
                     win.show_toast(&format!("Cestinamento fallito: {e}"));
                 }
                 Err(_) => {}
@@ -1331,28 +1422,25 @@ impl IrisWindow {
                 Ok(Ok(report)) => {
                     if move_files && !report.moved_asset_ids.is_empty() {
                         let mut moved_entries = Vec::new();
-                        {
-                            let st = win.imp().state.borrow();
-                            for id in &report.moved_asset_ids {
-                                if let Some(idx) = win.find_store_index(*id) {
-                                    if let Some(po) = st
-                                        .store
-                                        .item(idx)
-                                        .and_then(|o| o.downcast::<PhotoObject>().ok())
-                                    {
-                                        if let Some(a) = po.asset() {
-                                            moved_entries.push((idx as usize, a));
-                                        }
+                        let store = win.imp().state.borrow().store.clone();
+                        for id in &report.moved_asset_ids {
+                            if let Some(idx) = win.find_store_index(*id) {
+                                if let Some(po) = store
+                                    .item(idx)
+                                    .and_then(|o| o.downcast::<PhotoObject>().ok())
+                                {
+                                    if let Some(a) = po.asset() {
+                                        moved_entries.push((idx as usize, a));
                                     }
                                 }
                             }
-                            // Remove in descending index order
-                            moved_entries.sort_by_key(|a| std::cmp::Reverse(a.0));
-                            for (idx, _) in &moved_entries {
-                                st.store.remove(*idx as u32);
-                            }
-                            moved_entries.reverse();
                         }
+                        // Remove in descending index order
+                        moved_entries.sort_by_key(|a| std::cmp::Reverse(a.0));
+                        for (idx, _) in &moved_entries {
+                            store.remove(*idx as u32);
+                        }
+                        moved_entries.reverse();
                         win.imp()
                             .state
                             .borrow_mut()
@@ -1396,22 +1484,18 @@ impl IrisWindow {
         match action {
             UndoAction::MetadataChange { asset_id, previous } => {
                 if let Some(idx) = self.find_store_index(asset_id) {
-                    if let Some(po) = self
-                        .imp()
-                        .state
-                        .borrow()
-                        .store
+                    let (store, filter) = {
+                        let st = self.imp().state.borrow();
+                        (st.store.clone(), st.filter.clone())
+                    };
+                    if let Some(po) = store
                         .item(idx)
                         .and_then(|o| o.downcast::<PhotoObject>().ok())
                     {
                         if let Some(asset) = po.asset() {
                             po.update_culling(previous, None);
                             self.update_pill_culling(&po);
-                            self.imp()
-                                .state
-                                .borrow()
-                                .filter
-                                .changed(gtk::FilterChange::Different);
+                            filter.changed(gtk::FilterChange::Different);
                             self.persist_xmp_async(po, asset, previous);
                             self.show_toast("Modifica metadati annullata.");
                         }
@@ -1508,27 +1592,33 @@ impl IrisWindow {
     }
 
     fn step_asset(&self, delta: isize) {
-        let st = self.imp().state.borrow();
-        let total = st.filter_model.n_items();
+        let (filter_model, selection) = {
+            let st = self.imp().state.borrow();
+            (st.filter_model.clone(), st.selection.clone())
+        };
+        let total = filter_model.n_items();
         if total == 0 {
             return;
         }
-        let cur = st.selection.selected();
+        let cur = selection.selected();
         if cur == gtk::INVALID_LIST_POSITION {
-            st.selection.set_selected(0);
+            selection.set_selected(0);
             return;
         }
         let next = (cur as isize + delta).clamp(0, (total - 1) as isize) as u32;
         if next != cur {
-            st.selection.set_selected(next);
+            selection.set_selected(next);
         }
     }
 
     fn jump_to(&self, idx: u32) {
-        let st = self.imp().state.borrow();
-        let total = st.filter_model.n_items();
+        let (filter_model, selection) = {
+            let st = self.imp().state.borrow();
+            (st.filter_model.clone(), st.selection.clone())
+        };
+        let total = filter_model.n_items();
         if total > 0 {
-            st.selection.set_selected(idx.min(total - 1));
+            selection.set_selected(idx.min(total - 1));
         }
     }
 
@@ -1673,11 +1763,22 @@ impl IrisWindow {
 
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+            if mods.contains(gdk::ModifierType::ALT_MASK) {
+                return glib::Propagation::Proceed;
+            }
 
             if ctrl {
                 match key {
+                    gdk::Key::O | gdk::Key::o if shift => {
+                        win.show_open_folder_dialog();
+                        return glib::Propagation::Stop;
+                    }
                     gdk::Key::o => {
                         win.show_open_dialog();
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::question => {
+                        show_shortcuts_dialog(win.upcast_ref::<adw::ApplicationWindow>());
                         return glib::Propagation::Stop;
                     }
                     gdk::Key::z => {
@@ -1704,7 +1805,7 @@ impl IrisWindow {
                         }
                         return glib::Propagation::Stop;
                     }
-                    _ => {}
+                    _ => return glib::Propagation::Proceed,
                 }
             }
 
@@ -1866,8 +1967,39 @@ impl IrisWindow {
     }
 
     fn show_open_dialog(&self) {
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("Foto RAW e Immagini"));
+        for ext in [
+            "raf", "RAF", "dng", "DNG", "arw", "ARW", "nef", "NEF", "cr2", "CR2", "cr3", "CR3",
+            "orf", "ORF", "rw2", "RW2", "pef", "PEF", "srw", "SRW", "rwl", "RWL", "3fr", "3FR",
+            "jpg", "JPG", "jpeg", "JPEG", "png", "PNG", "webp", "WEBP",
+        ] {
+            filter.add_suffix(ext);
+        }
+
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&filter);
+
         let dialog = gtk::FileDialog::builder()
-            .title("Apri cartella o foto")
+            .title("Apri foto")
+            .modal(true)
+            .filters(&filters)
+            .default_filter(&filter)
+            .build();
+
+        let win_weak = self.downgrade();
+        dialog.open(Some(self), gio::Cancellable::NONE, move |res| {
+            if let (Ok(file), Some(win)) = (res, win_weak.upgrade()) {
+                if let Some(path) = file.path() {
+                    win.open_path(path);
+                }
+            }
+        });
+    }
+
+    fn show_open_folder_dialog(&self) {
+        let dialog = gtk::FileDialog::builder()
+            .title("Apri cartella")
             .modal(true)
             .build();
 
@@ -1884,6 +2016,7 @@ impl IrisWindow {
     fn show_toast(&self, message: &str) {
         if let Some(toasts) = self.imp().state.borrow().toast_overlay.as_ref() {
             let toast = adw::Toast::new(message);
+            toast.set_use_markup(false);
             toast.set_timeout(4);
             toasts.add_toast(toast);
         }
@@ -1894,6 +2027,7 @@ impl IrisWindow {
             let toast = adw::Toast::builder()
                 .title(message)
                 .button_label("Annulla")
+                .use_markup(false)
                 .timeout(5)
                 .build();
             let win_weak = self.downgrade();

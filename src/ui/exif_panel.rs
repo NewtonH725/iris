@@ -48,7 +48,7 @@ impl ExifPanel {
 
         // 2. Exposure & Optics
         let optics_group = adw::PreferencesGroup::builder()
-            .title("Esposizione & Ottica")
+            .title("Esposizione &amp; Ottica")
             .build();
         let row_camera = make_kv_row("Fotocamera");
         let row_lens = make_kv_row("Obiettivo");
@@ -66,7 +66,7 @@ impl ExifPanel {
 
         // 3. File & Color
         let file_group = adw::PreferencesGroup::builder()
-            .title("File & Colore")
+            .title("File &amp; Colore")
             .build();
         let row_filename = make_kv_row("File");
         let kind_badge = gtk::Label::new(Some("—"));
@@ -194,6 +194,7 @@ fn make_kv_row(title: &str) -> adw::ActionRow {
         .title(title)
         .subtitle("—")
         .subtitle_selectable(true)
+        .use_markup(false)
         .build()
 }
 

@@ -64,6 +64,11 @@ impl ByteBudgetLru {
     fn len(&self) -> usize {
         self.map.len()
     }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.current_bytes = 0;
+    }
 }
 
 #[derive(Clone)]
@@ -281,6 +286,20 @@ impl ImageCache {
     /// Increments the request epoch to cancel obsolete background jobs and returns the new epoch.
     pub fn advance_epoch(&self) -> u64 {
         self.request_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Cancels pending jobs and clears both full-preview and thumbnail caches.
+    pub fn clear(&self) {
+        self.advance_epoch();
+        if let Ok(mut state) = self.queue.0.lock() {
+            state.heap.clear();
+        }
+        if let Ok(mut c) = self.full_cache.lock() {
+            c.clear();
+        }
+        if let Ok(mut c) = self.thumb_cache.lock() {
+            c.clear();
+        }
     }
 
     /// Advances the request epoch (cancelling stale queued jobs) and schedules

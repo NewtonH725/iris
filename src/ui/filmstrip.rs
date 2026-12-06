@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use gtk4 as gtk;
@@ -16,11 +17,12 @@ use crate::ui::photo_object::PhotoObject;
 
 const FILMSTRIP_THUMB_EDGE: u32 = 220;
 
-type HandlerMap = Rc<RefCell<HashMap<usize, (PhotoObject, Vec<glib::SignalHandlerId>)>>>;
+type HandlerMap =
+    Rc<RefCell<HashMap<usize, (PhotoObject, Vec<glib::SignalHandlerId>, Arc<AtomicBool>)>>>;
 
 struct FilmstripThumbMsg {
     asset_id: usize,
-    decoded: Arc<DecodedImage>,
+    decoded: Option<Arc<DecodedImage>>,
 }
 
 /// Collapsible bottom filmstrip (`gtk::Revealer` + horizontal `gtk::ListView`).
@@ -44,13 +46,15 @@ impl IrisFilmstrip {
         glib::spawn_future_local(async move {
             while let Ok(msg) = rx.recv().await {
                 pending_rx.borrow_mut().remove(&msg.asset_id);
-                cache_rx.insert_thumbnail(
-                    msg.asset_id,
-                    FILMSTRIP_THUMB_EDGE,
-                    Arc::clone(&msg.decoded),
-                );
-                if let Some(po) = active_rx.borrow().get(&msg.asset_id) {
-                    po.set_thumbnail(texture_from_decoded(&msg.decoded));
+                if let Some(decoded) = msg.decoded {
+                    cache_rx.insert_thumbnail(
+                        msg.asset_id,
+                        FILMSTRIP_THUMB_EDGE,
+                        Arc::clone(&decoded),
+                    );
+                    if let Some(po) = active_rx.borrow().get(&msg.asset_id) {
+                        po.set_thumbnail(texture_from_decoded(&decoded));
+                    }
                 }
             }
         });
@@ -146,6 +150,7 @@ impl IrisFilmstrip {
             }
             apply_culling_visuals(&card, &picture, &pick_dot, &stars_lbl, &po);
 
+            let cancel = Arc::new(AtomicBool::new(false));
             if let Some(tex) = po.thumbnail() {
                 picture.set_paintable(Some(&tex));
             } else if let Some(cached) = cache_bind.peek_thumbnail(asset_id, FILMSTRIP_THUMB_EDGE) {
@@ -157,14 +162,22 @@ impl IrisFilmstrip {
                 if pending_bind.borrow_mut().insert(asset_id) {
                     if let Some(asset) = po.asset() {
                         let tx = tx_bind.clone();
+                        let cancel_bg = Arc::clone(&cancel);
                         rayon::spawn(move || {
-                            if let Ok(decoded) = decode_thumbnail(&asset, FILMSTRIP_THUMB_EDGE) {
+                            if cancel_bg.load(Ordering::Relaxed) {
                                 let _ = tx.send_blocking(FilmstripThumbMsg {
                                     asset_id,
-                                    decoded: Arc::new(decoded),
+                                    decoded: None,
                                 });
+                                return;
                             }
+                            let decoded = decode_thumbnail(&asset, FILMSTRIP_THUMB_EDGE)
+                                .ok()
+                                .map(Arc::new);
+                            let _ = tx.send_blocking(FilmstripThumbMsg { asset_id, decoded });
                         });
+                    } else {
+                        pending_bind.borrow_mut().remove(&asset_id);
                     }
                 }
             }
@@ -195,7 +208,7 @@ impl IrisFilmstrip {
             let key = list_item.as_ptr() as usize;
             handlers_bind
                 .borrow_mut()
-                .insert(key, (po, vec![h1, h2, h3]));
+                .insert(key, (po, vec![h1, h2, h3], cancel));
         });
 
         let active_unbind = Rc::clone(&active_objects);
@@ -205,7 +218,8 @@ impl IrisFilmstrip {
                 return;
             };
             let key = list_item.as_ptr() as usize;
-            if let Some((po, ids)) = handlers_unbind.borrow_mut().remove(&key) {
+            if let Some((po, ids, cancel)) = handlers_unbind.borrow_mut().remove(&key) {
+                cancel.store(true, Ordering::Relaxed);
                 for id in ids {
                     po.disconnect(id);
                 }

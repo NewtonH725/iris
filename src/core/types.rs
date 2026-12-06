@@ -119,6 +119,14 @@ impl PhotoAsset {
             if p.exists() {
                 paths.push(p.clone());
             }
+        } else if let Some(fallback_xmp) = self
+            .primary_path()
+            .and_then(|p| p.parent())
+            .map(|dir| dir.join(format!("{}.xmp", self.stem)))
+        {
+            if fallback_xmp.exists() {
+                paths.push(fallback_xmp);
+            }
         }
         paths
     }

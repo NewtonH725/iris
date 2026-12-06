@@ -28,10 +28,8 @@ pub fn run_gui(initial_paths: Vec<PathBuf>) -> ExitCode {
         load_css();
     });
 
-    let initial_for_activate = initial_paths.clone();
     app.connect_activate(move |app| {
-        let target = initial_for_activate.first().cloned();
-        present_window(app, target);
+        present_window(app, None);
     });
 
     app.connect_open(move |app, files, _| {
@@ -39,11 +37,17 @@ pub fn run_gui(initial_paths: Vec<PathBuf>) -> ExitCode {
         present_window(app, target);
     });
 
-    // Pass only program name to GTK so our clap flags don't confuse GApplication
+    // Pass program name + file/folder arguments so GApplication HANDLES_OPEN forwards
+    // paths to any existing single-instance window over D-Bus.
     let program_arg = std::env::args()
         .next()
         .unwrap_or_else(|| "iris".to_string());
-    let exit_code = app.run_with_args(&[program_arg]);
+    let mut gtk_args = Vec::with_capacity(1 + initial_paths.len());
+    gtk_args.push(program_arg);
+    for p in &initial_paths {
+        gtk_args.push(p.to_string_lossy().into_owned());
+    }
+    let exit_code = app.run_with_args(&gtk_args);
     if exit_code == gtk::glib::ExitCode::SUCCESS {
         ExitCode::SUCCESS
     } else {
@@ -52,7 +56,10 @@ pub fn run_gui(initial_paths: Vec<PathBuf>) -> ExitCode {
 }
 
 fn present_window(app: &adw::Application, initial_path: Option<PathBuf>) {
-    if let Some(existing) = app.active_window() {
+    if let Some(existing) = app
+        .active_window()
+        .or_else(|| app.windows().into_iter().next())
+    {
         if let Some(path) = initial_path {
             if let Some(win) = existing.downcast_ref::<IrisWindow>() {
                 win.open_path(path);

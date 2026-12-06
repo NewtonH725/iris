@@ -68,6 +68,7 @@ pub fn spawn_manual_update_check(
                         "Iris è aggiornato (v{})",
                         env!("CARGO_PKG_VERSION")
                     ));
+                    toast.set_use_markup(false);
                     toast.set_timeout(4);
                     toasts.add_toast(toast);
                 }
@@ -75,6 +76,7 @@ pub fn spawn_manual_update_check(
             Ok(Err(err)) => {
                 if let Some(toasts) = toast_weak.upgrade() {
                     let toast = adw::Toast::new(&format!("Controllo aggiornamenti fallito: {err}"));
+                    toast.set_use_markup(false);
                     toast.set_timeout(5);
                     toasts.add_toast(toast);
                 }
@@ -225,6 +227,7 @@ fn start_install_with_progress(
                     }
                     if let Some(toasts) = toast_weak.upgrade() {
                         let toast = adw::Toast::new(&format!("Aggiornamento fallito: {err_msg}"));
+                        toast.set_use_markup(false);
                         toast.set_timeout(6);
                         toasts.add_toast(toast);
                     }
