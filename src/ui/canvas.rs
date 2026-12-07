@@ -20,7 +20,27 @@ pub enum ZoomMode {
     Custom { scale: f64, pan_x: f64, pan_y: f64 },
 }
 
-type ZoomCallback = Rc<dyn Fn(&str)>;
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZoomState {
+    pub has_image: bool,
+    pub is_fit: bool,
+    pub zoom_factor: f64,
+    pub fit_scale: f64,
+    pub min_zoom: f64,
+    pub max_zoom: f64,
+}
+
+impl ZoomState {
+    pub fn label(self) -> String {
+        if !self.has_image || self.is_fit {
+            "Fit".to_string()
+        } else {
+            format!("{}%", (self.zoom_factor * 100.0).round() as u32)
+        }
+    }
+}
+
+type ZoomCallback = Rc<dyn Fn(ZoomState)>;
 
 #[derive(Default)]
 struct CanvasState {
@@ -30,6 +50,8 @@ struct CanvasState {
     zoom_mode: Option<ZoomMode>,
     hold_prev_mode: Option<ZoomMode>,
     hold_timer: Option<glib::SourceId>,
+    resize_notify_source: Option<glib::SourceId>,
+    last_allocated: (i32, i32),
     press_start: Option<(f64, f64)>,
     is_dragging: bool,
     drag_start_pan: (f64, f64),
@@ -66,6 +88,53 @@ mod imp {
     }
 
     impl WidgetImpl for IrisCanvas {
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            self.parent_size_allocate(width, height, baseline);
+            let obj = self.obj();
+            let should_schedule = {
+                let mut st = self.state.borrow_mut();
+                let changed = st.last_allocated != (width, height);
+                st.last_allocated = (width, height);
+                if !changed || st.texture.is_none() || width <= 0 || height <= 0 {
+                    false
+                } else {
+                    if let Some(ZoomMode::Custom {
+                        scale,
+                        pan_x,
+                        pan_y,
+                    }) = st.zoom_mode
+                    {
+                        let sf = obj.scale_factor().max(1) as f64;
+                        let lscale = scale / sf;
+                        let (nx, ny) = clamp_pan(
+                            pan_x,
+                            pan_y,
+                            width as f64,
+                            height as f64,
+                            st.img_width as f64 * lscale,
+                            st.img_height as f64 * lscale,
+                        );
+                        st.zoom_mode = Some(ZoomMode::Custom {
+                            scale,
+                            pan_x: nx,
+                            pan_y: ny,
+                        });
+                    }
+                    st.resize_notify_source.is_none()
+                }
+            };
+            if should_schedule {
+                let c_weak = obj.downgrade();
+                let src = glib::idle_add_local_once(move || {
+                    if let Some(c) = c_weak.upgrade() {
+                        c.imp().state.borrow_mut().resize_notify_source = None;
+                        c.notify_zoom_changed();
+                    }
+                });
+                self.state.borrow_mut().resize_notify_source = Some(src);
+            }
+        }
+
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             let obj = self.obj();
             let w = obj.width() as f64;
@@ -165,24 +234,104 @@ impl IrisCanvas {
             st.is_dragging = false;
         }
 
-        self.notify_zoom_label();
+        self.notify_zoom_changed();
         self.queue_draw();
     }
 
     pub fn clear(&self) {
-        let mut st = self.imp().state.borrow_mut();
-        if let Some(id) = st.hold_timer.take() {
-            id.remove();
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if let Some(id) = st.hold_timer.take() {
+                id.remove();
+            }
+            if let Some(id) = st.resize_notify_source.take() {
+                id.remove();
+            }
+            st.texture = None;
+            st.img_width = 0;
+            st.img_height = 0;
+            st.zoom_mode = Some(ZoomMode::Fit);
+            st.hold_prev_mode = None;
+            st.is_dragging = false;
         }
-        st.texture = None;
-        st.img_width = 0;
-        st.img_height = 0;
-        st.zoom_mode = Some(ZoomMode::Fit);
+        self.notify_zoom_changed();
         self.queue_draw();
     }
 
-    pub fn set_on_zoom_changed<F: Fn(&str) + 'static>(&self, cb: F) {
+    pub fn connect_zoom_changed<F: Fn(ZoomState) + 'static>(&self, cb: F) {
         self.imp().state.borrow_mut().on_zoom_changed = Some(Rc::new(cb));
+    }
+
+    pub fn zoom_state(&self) -> ZoomState {
+        let st = self.imp().state.borrow();
+        let has_image = st.texture.is_some() && st.img_width > 0 && st.img_height > 0;
+        let fit_s = self.compute_fit_scale(&st);
+        let min_zoom = fit_s.min(MAX_ZOOM_SCALE);
+        let max_zoom = MAX_ZOOM_SCALE.max(min_zoom * 2.0);
+        let mode = st.zoom_mode.unwrap_or(ZoomMode::Fit);
+        match mode {
+            ZoomMode::Fit => ZoomState {
+                has_image,
+                is_fit: true,
+                zoom_factor: fit_s,
+                fit_scale: fit_s,
+                min_zoom,
+                max_zoom,
+            },
+            ZoomMode::Custom { scale, .. } => ZoomState {
+                has_image,
+                is_fit: false,
+                zoom_factor: scale,
+                fit_scale: fit_s,
+                min_zoom,
+                max_zoom,
+            },
+        }
+    }
+
+    pub fn zoom_factor(&self) -> f64 {
+        self.zoom_state().zoom_factor
+    }
+
+    pub fn min_zoom(&self) -> f64 {
+        self.zoom_state().min_zoom
+    }
+
+    pub fn max_zoom(&self) -> f64 {
+        self.zoom_state().max_zoom
+    }
+
+    /// Sets zoom programmatically centered on the viewport center, clamping pan and redrawing.
+    pub fn set_zoom_centered(&self, target_zoom: f64) {
+        let w = self.width() as f64;
+        let h = self.height() as f64;
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        self.zoom_to_scale_at(target_zoom, w * 0.5, h * 0.5);
+    }
+
+    /// Sets zoom from the UI zoom slider, clamping between `Fit` and `max_zoom` and snapping to
+    /// `Fit` at the lower bound while keeping the viewport center anchored.
+    pub fn set_zoom_from_ui(&self, target_zoom: f64) {
+        let zs = self.zoom_state();
+        if !zs.has_image {
+            return;
+        }
+        let clamped = target_zoom.clamp(zs.min_zoom, zs.max_zoom);
+        if clamped <= zs.min_zoom * 1.002 {
+            let already_fit = matches!(
+                self.imp().state.borrow().zoom_mode.unwrap_or(ZoomMode::Fit),
+                ZoomMode::Fit
+            );
+            if !already_fit {
+                self.set_fit();
+            } else {
+                self.notify_zoom_changed();
+            }
+            return;
+        }
+        self.set_zoom_centered(clamped);
     }
 
     /// Toggles between `Fit` and `100%` (1:1 native pixels) centered on widget center or cursor.
@@ -207,18 +356,35 @@ impl IrisCanvas {
         }
     }
 
+    /// Toggles between `Fit` and `100%` anchored at the viewport center.
+    pub fn toggle_fit_100_centered(&self) {
+        let is_fit = matches!(
+            self.imp().state.borrow().zoom_mode.unwrap_or(ZoomMode::Fit),
+            ZoomMode::Fit
+        );
+        if is_fit {
+            self.set_zoom_centered(1.0);
+        } else {
+            self.set_fit();
+        }
+    }
+
     pub fn set_fit(&self) {
         {
             let mut st = self.imp().state.borrow_mut();
             st.zoom_mode = Some(ZoomMode::Fit);
             st.hold_prev_mode = None;
         }
-        self.notify_zoom_label();
+        self.notify_zoom_changed();
         self.queue_draw();
     }
 
-    fn fit_scale(&self) -> f64 {
+    pub fn fit_scale(&self) -> f64 {
         let st = self.imp().state.borrow();
+        self.compute_fit_scale(&st)
+    }
+
+    fn compute_fit_scale(&self, st: &CanvasState) -> f64 {
         let w = self.width() as f64;
         let h = self.height() as f64;
         if w <= 0.0 || h <= 0.0 || st.img_width == 0 || st.img_height == 0 {
@@ -236,7 +402,8 @@ impl IrisCanvas {
         }
         let sf = self.scale_factor().max(1) as f64;
         let fit_s = self.fit_scale();
-        let clamped_scale = target_scale.clamp(MIN_ZOOM_SCALE.min(fit_s), MAX_ZOOM_SCALE);
+        let max_z = MAX_ZOOM_SCALE.max(fit_s * 2.0);
+        let clamped_scale = target_scale.clamp(MIN_ZOOM_SCALE.min(fit_s), max_z);
 
         {
             let mut st = self.imp().state.borrow_mut();
@@ -276,21 +443,39 @@ impl IrisCanvas {
             });
         }
 
-        self.notify_zoom_label();
+        self.notify_zoom_changed();
         self.queue_draw();
     }
 
-    fn notify_zoom_label(&self) {
-        let (label, cb_opt) = {
+    fn notify_zoom_changed(&self) {
+        let (zoom_state, cb_opt) = {
             let st = self.imp().state.borrow();
-            let label = match st.zoom_mode.unwrap_or(ZoomMode::Fit) {
-                ZoomMode::Fit => "Fit".to_string(),
-                ZoomMode::Custom { scale, .. } => format!("{}%", (scale * 100.0).round() as u32),
+            let has_image = st.texture.is_some() && st.img_width > 0 && st.img_height > 0;
+            let fit_s = self.compute_fit_scale(&st);
+            let min_zoom = fit_s.min(MAX_ZOOM_SCALE);
+            let max_zoom = MAX_ZOOM_SCALE.max(min_zoom * 2.0);
+            let zs = match st.zoom_mode.unwrap_or(ZoomMode::Fit) {
+                ZoomMode::Fit => ZoomState {
+                    has_image,
+                    is_fit: true,
+                    zoom_factor: fit_s,
+                    fit_scale: fit_s,
+                    min_zoom,
+                    max_zoom,
+                },
+                ZoomMode::Custom { scale, .. } => ZoomState {
+                    has_image,
+                    is_fit: false,
+                    zoom_factor: scale,
+                    fit_scale: fit_s,
+                    min_zoom,
+                    max_zoom,
+                },
             };
-            (label, st.on_zoom_changed.clone())
+            (zs, st.on_zoom_changed.clone())
         };
         if let Some(cb) = cb_opt {
-            cb(&label);
+            cb(zoom_state);
         }
     }
 
@@ -424,7 +609,7 @@ impl IrisCanvas {
                 {
                     c.imp().state.borrow_mut().zoom_mode = Some(prev);
                 }
-                c.notify_zoom_label();
+                c.notify_zoom_changed();
                 c.queue_draw();
             } else if !was_dragging {
                 if let Some((px, py)) = press_start {

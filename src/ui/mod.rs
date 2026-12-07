@@ -8,3 +8,4 @@ pub mod photo_object;
 pub mod shortcuts_dialog;
 pub mod update_dialog;
 pub mod window;
+pub mod zoom_bar;

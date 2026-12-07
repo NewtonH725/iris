@@ -1,4 +1,69 @@
-/* Iris — Neutral Dark GNOME Theme */
+/* Iris — Neutral Dark GNOME Theme with RAW Manager Yellow Accents (#FFC107 / #FFB300) */
+
+:root {
+    --accent-bg-color: #FFC107;
+    --accent-fg-color: #121212;
+    --accent-color: #FFC107;
+}
+
+@define-color accent_bg_color #FFC107;
+@define-color accent_fg_color #121212;
+@define-color accent_color #FFC107;
+
+*:focus-visible {
+    outline-color: rgba(255, 193, 7, 0.85);
+}
+
+button.suggested-action {
+    background-color: #FFC107;
+    color: #121212;
+    font-weight: 600;
+}
+
+button.suggested-action:hover {
+    background-color: #FFB300;
+    color: #121212;
+}
+
+button.suggested-action:active {
+    background-color: #FFA000;
+    color: #121212;
+}
+
+.iris-header-overlay togglebutton:checked,
+headerbar togglebutton:checked {
+    background-color: rgba(255, 193, 7, 0.20);
+    color: #FFC107;
+    border: 1px solid rgba(255, 193, 7, 0.48);
+}
+
+progressbar > trough > progress {
+    background-color: #FFC107;
+}
+
+scale trough {
+    background-color: rgba(255, 255, 255, 0.16);
+    min-height: 4px;
+    border-radius: 999px;
+}
+
+scale trough highlight {
+    background-color: #FFC107;
+    border-radius: 999px;
+}
+
+scale slider {
+    background-color: #FFC107;
+    border: 2px solid #121212;
+    border-radius: 999px;
+    min-width: 14px;
+    min-height: 14px;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+scale:hover slider {
+    background-color: #FFB300;
+}
 
 .iris-canvas-bg {
     background-color: #121212;
@@ -63,9 +128,9 @@
 }
 
 .iris-badge-raw {
-    background-color: rgba(245, 158, 11, 0.22);
-    color: #fcd34d;
-    border: 1px solid rgba(245, 158, 11, 0.38);
+    background-color: rgba(255, 193, 7, 0.20);
+    color: #FFC107;
+    border: 1px solid rgba(255, 193, 7, 0.42);
 }
 
 .iris-badge-jpg {
@@ -76,9 +141,62 @@
 
 .iris-zoom-pill {
     background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid transparent;
     border-radius: 6px;
     padding: 2px 8px;
     font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum";
+}
+
+.iris-zoom-pill-active {
+    background-color: rgba(255, 193, 7, 0.18);
+    color: #FFC107;
+    border-color: rgba(255, 193, 7, 0.40);
+}
+
+.iris-zoom-bar {
+    background-color: rgba(18, 18, 18, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 999px;
+    padding: 4px 10px;
+    transition: opacity 220ms ease;
+}
+
+.iris-zoom-step-btn {
+    min-width: 24px;
+    min-height: 24px;
+    padding: 2px;
+    color: rgba(255, 255, 255, 0.86);
+}
+
+.iris-zoom-step-btn:hover {
+    color: #FFC107;
+    background-color: rgba(255, 193, 7, 0.14);
+}
+
+.iris-zoom-value-btn {
+    min-height: 24px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    color: rgba(255, 255, 255, 0.92);
+}
+
+.iris-zoom-value-btn:hover {
+    background-color: rgba(255, 255, 255, 0.08);
+}
+
+.iris-zoom-value-active {
+    background-color: rgba(255, 193, 7, 0.20);
+    color: #FFC107;
+    border-color: rgba(255, 193, 7, 0.45);
+}
+
+.iris-zoom-value-label {
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
     font-feature-settings: "tnum";
 }
 
@@ -151,7 +269,7 @@
 }
 
 .iris-stars-label {
-    color: #f59e0b;
+    color: #FFC107;
     font-size: 12px;
     letter-spacing: 1px;
 }
@@ -167,8 +285,12 @@
     font-size: 13px;
 }
 
+.iris-star-btn:hover {
+    color: rgba(255, 193, 7, 0.78);
+}
+
 .iris-star-btn-active {
-    color: #f59e0b;
+    color: #FFC107;
 }
 
 .iris-pill-box {
@@ -194,6 +316,6 @@ listview > row {
 
 gridview > child:selected .iris-grid-card,
 listview > row:selected .iris-filmstrip-card {
-    outline: 2px solid rgba(255, 255, 255, 0.85);
+    outline: 2px solid #FFC107;
     outline-offset: 1px;
 }

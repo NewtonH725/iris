@@ -27,6 +27,7 @@ use crate::ui::grid_view::IrisGridView;
 use crate::ui::photo_object::PhotoObject;
 use crate::ui::shortcuts_dialog::show_shortcuts_dialog;
 use crate::ui::update_dialog::{spawn_manual_update_check, spawn_update_check};
+use crate::ui::zoom_bar::IrisZoomBar;
 
 const SPINNER_DELAY_MS: u64 = 120;
 const FULLSCREEN_HIDE_MS: u64 = 2000;
@@ -91,6 +92,7 @@ struct WindowState {
     zoom_pill: Option<gtk::Label>,
     filter_btn_label: Option<gtk::Label>,
     thumb_scale: Option<gtk::Scale>,
+    zoom_bar: Option<Rc<IrisZoomBar>>,
     grid_toggle_btn: Option<gtk::ToggleButton>,
     filmstrip_toggle_btn: Option<gtk::ToggleButton>,
     pill_box: Option<gtk::Box>,
@@ -141,6 +143,7 @@ impl Default for WindowState {
             zoom_pill: None,
             filter_btn_label: None,
             thumb_scale: None,
+            zoom_bar: None,
             grid_toggle_btn: None,
             filmstrip_toggle_btn: None,
             pill_box: None,
@@ -328,11 +331,19 @@ impl IrisWindow {
 
         // GPU Canvas + Filmstrip container for Single View
         let canvas = IrisCanvas::new();
+        let zoom_bar = Rc::new(IrisZoomBar::new(&canvas));
         let win_weak = self.downgrade();
-        canvas.set_on_zoom_changed(move |label| {
+        let zoom_bar_cb = Rc::clone(&zoom_bar);
+        canvas.connect_zoom_changed(move |zs| {
+            zoom_bar_cb.sync_from_canvas(zs);
             if let Some(win) = win_weak.upgrade() {
                 if let Some(zp) = win.imp().state.borrow().zoom_pill.as_ref() {
-                    zp.set_text(label);
+                    zp.set_text(&zs.label());
+                    if zs.has_image && !zs.is_fit {
+                        zp.add_css_class("iris-zoom-pill-active");
+                    } else {
+                        zp.remove_css_class("iris-zoom-pill-active");
+                    }
                 }
             }
         });
@@ -415,7 +426,39 @@ impl IrisWindow {
         single_overlay.add_overlay(&prev_btn);
         single_overlay.add_overlay(&next_btn);
         single_overlay.add_overlay(&pill_box);
+        single_overlay.add_overlay(zoom_bar.widget());
         single_overlay.add_overlay(&spinner_box);
+
+        // Keep centered EXIF/culling pill from overlapping the bottom-right zoom bar on narrow windows.
+        let pill_for_pos = pill_box.clone();
+        let zoom_for_pos = zoom_bar.widget().clone();
+        single_overlay.connect_get_child_position(move |overlay, widget| {
+            if widget != pill_for_pos.upcast_ref::<gtk::Widget>() || !zoom_for_pos.is_visible() {
+                return None;
+            }
+            let ow = overlay.width();
+            let oh = overlay.height();
+            if ow <= 0 || oh <= 0 {
+                return None;
+            }
+            let (_, pill_nat) = pill_for_pos.preferred_size();
+            let (_, zoom_nat) = zoom_for_pos.preferred_size();
+            let pw = pill_nat.width();
+            let ph = pill_nat.height();
+            let zw = zoom_nat.width();
+            let margin = 18;
+            let gap = 12;
+            let centered_x = (ow - pw) / 2;
+            let max_right = ow - margin - zw - gap;
+            if centered_x + pw > max_right {
+                let shifted_x = (max_right - pw).max(margin);
+                let y = (oh - margin - ph).max(0);
+                let alloc_w = pw.min((max_right - shifted_x).max(0));
+                Some(gdk::Rectangle::new(shifted_x, y, alloc_w, ph))
+            } else {
+                None
+            }
+        });
 
         let single_container = gtk::Box::new(gtk::Orientation::Vertical, 0);
         single_overlay.set_vexpand(true);
@@ -589,6 +632,7 @@ impl IrisWindow {
             st.zoom_pill = Some(zoom_pill);
             st.filter_btn_label = Some(filter_btn_label);
             st.thumb_scale = Some(thumb_scale);
+            st.zoom_bar = Some(zoom_bar);
             st.grid_toggle_btn = Some(grid_toggle_btn);
             st.filmstrip_toggle_btn = Some(filmstrip_toggle_btn);
             st.pill_box = Some(pill_box);
@@ -1685,6 +1729,9 @@ impl IrisWindow {
             st.prev_btn.as_ref().map(|w| w.upcast_ref::<gtk::Widget>()),
             st.next_btn.as_ref().map(|w| w.upcast_ref::<gtk::Widget>()),
             st.pill_box.as_ref().map(|w| w.upcast_ref::<gtk::Widget>()),
+            st.zoom_bar
+                .as_ref()
+                .map(|z| z.widget().upcast_ref::<gtk::Widget>()),
         ]
         .into_iter()
         .flatten()

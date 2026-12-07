@@ -6,8 +6,8 @@
       <stop offset="100%" stop-color="#19191e"/>
     </linearGradient>
     <linearGradient id="rimGrad" x1="0" y1="22" x2="0" y2="106" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#8e8e98"/>
-      <stop offset="100%" stop-color="#484852"/>
+      <stop offset="0%" stop-color="#FFC107"/>
+      <stop offset="100%" stop-color="#FFB300"/>
     </linearGradient>
     <linearGradient id="bladeA" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#3a3a42"/>
@@ -17,14 +17,14 @@
       <stop offset="0%" stop-color="#34343c"/>
       <stop offset="100%" stop-color="#202024"/>
     </linearGradient>
-    <radialGradient id="coatingCyan" cx="38%" cy="34%" r="55%">
-      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.72"/>
-      <stop offset="65%" stop-color="#0284c7" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#0284c7" stop-opacity="0"/>
+    <radialGradient id="coatingYellow" cx="38%" cy="34%" r="58%">
+      <stop offset="0%" stop-color="#FFC107" stop-opacity="0.72"/>
+      <stop offset="65%" stop-color="#FFB300" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#FFB300" stop-opacity="0"/>
     </radialGradient>
     <radialGradient id="coatingAmber" cx="68%" cy="68%" r="48%">
-      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.58"/>
-      <stop offset="100%" stop-color="#f59e0b" stop-opacity="0"/>
+      <stop offset="0%" stop-color="#FFB300" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#FFB300" stop-opacity="0"/>
     </radialGradient>
     <clipPath id="irisClip">
       <circle cx="64" cy="64" r="31"/>
@@ -40,7 +40,7 @@
         fill="url(#almondGrad)" stroke="url(#rimGrad)" stroke-width="2.5"/>
 
   <!-- Recessed iris housing -->
-  <circle cx="64" cy="64" r="33" fill="#141418" stroke="#4a4a54" stroke-width="1.5"/>
+  <circle cx="64" cy="64" r="33" fill="#181818" stroke="#FFB300" stroke-opacity="0.72" stroke-width="1.6"/>
 
   <!-- 6-blade photographic diaphragm -->
   <g clip-path="url(#irisClip)">
@@ -55,11 +55,11 @@
 
   <!-- Hexagonal dark aperture -->
   <polygon points="64,51 75.3,57.5 75.3,70.5 64,77 52.7,70.5 52.7,57.5"
-           fill="#0c0c10" stroke="#4e4e58" stroke-width="1.2"/>
+           fill="#0c0c10" stroke="#FFC107" stroke-opacity="0.65" stroke-width="1.2"/>
 
-  <!-- Multi-coating optical reflections (cyan & amber) -->
-  <circle cx="64" cy="64" r="13" fill="url(#coatingCyan)"/>
+  <!-- Multi-coating optical reflections (RAW Manager yellow/amber) -->
+  <circle cx="64" cy="64" r="13" fill="url(#coatingYellow)"/>
   <circle cx="64" cy="64" r="13" fill="url(#coatingAmber)"/>
-  <circle cx="58.5" cy="58.5" r="3.2" fill="#e0f2fe" fill-opacity="0.82"/>
-  <circle cx="70" cy="70.5" r="1.6" fill="#fcd34d" fill-opacity="0.65"/>
+  <circle cx="58.5" cy="58.5" r="3.2" fill="#FFF8E1" fill-opacity="0.88"/>
+  <circle cx="70" cy="70.5" r="1.6" fill="#FFC107" fill-opacity="0.82"/>
 </svg>
