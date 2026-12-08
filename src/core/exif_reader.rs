@@ -44,27 +44,11 @@ fn parse_exif_from_reader<R: std::io::BufRead + std::io::Seek>(reader: &mut R) -
     };
 
     if let Some(field) = exif.get_field(Tag::Model, In::PRIMARY) {
-        let s = field
-            .display_value()
-            .to_string()
-            .trim_matches('"')
-            .trim()
-            .to_string();
-        if !s.is_empty() {
-            info.camera_model = Some(s);
-        }
+        info.camera_model = extract_clean_exif_string(field);
     }
 
     if let Some(field) = exif.get_field(Tag::LensModel, In::PRIMARY) {
-        let s = field
-            .display_value()
-            .to_string()
-            .trim_matches('"')
-            .trim()
-            .to_string();
-        if !s.is_empty() {
-            info.lens_model = Some(s);
-        }
+        info.lens_model = extract_clean_exif_string(field);
     }
 
     if let Some(field) = exif.get_field(Tag::FocalLength, In::PRIMARY) {
@@ -137,13 +121,42 @@ fn parse_exif_from_reader<R: std::io::BufRead + std::io::Seek>(reader: &mut R) -
         .get_field(Tag::DateTimeOriginal, In::PRIMARY)
         .or_else(|| exif.get_field(Tag::DateTime, In::PRIMARY))
     {
-        let s = field.display_value().to_string().trim().to_string();
-        if !s.is_empty() {
-            info.date_taken = Some(s);
-        }
+        info.date_taken = extract_clean_exif_string(field);
     }
 
     info
+}
+
+fn clean_ascii_bytes(bytes: &[u8]) -> Option<String> {
+    let before_nul = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
+    let text = String::from_utf8_lossy(before_nul);
+    let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Extracts and sanitizes EXIF text fields, ignoring trailing `NUL` padding and post-NUL garbage.
+fn extract_clean_exif_string(field: &exif::Field) -> Option<String> {
+    match &field.value {
+        Value::Ascii(chunks) => chunks.iter().find_map(|bytes| clean_ascii_bytes(bytes)),
+        _ => {
+            let s = field.display_value().to_string();
+            let cleaned: String = s
+                .chars()
+                .filter(|c| *c != '\0' && !c.is_control())
+                .collect();
+            let trimmed = cleaned.trim().trim_matches('"').trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    }
 }
 
 fn detect_jpeg_icc_profile(path: &Path) -> Option<String> {
@@ -221,4 +234,62 @@ fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exif::Field;
+
+    fn ascii_field(tag: Tag, chunks: Vec<Vec<u8>>) -> Field {
+        Field {
+            tag,
+            ifd_num: In::PRIMARY,
+            value: Value::Ascii(chunks),
+        }
+    }
+
+    #[test]
+    fn test_clean_exif_string_strips_long_nul_padding() {
+        let mut chunks = vec![b"AF 56/1.2 XF".to_vec()];
+        chunks.extend((0..50).map(|_| Vec::new()));
+        let field = ascii_field(Tag::LensModel, chunks);
+        assert_eq!(
+            extract_clean_exif_string(&field).as_deref(),
+            Some("AF 56/1.2 XF")
+        );
+    }
+
+    #[test]
+    fn test_clean_exif_string_ignores_post_nul_garbage_and_control_chars() {
+        let field = ascii_field(
+            Tag::LensModel,
+            vec![
+                b"  AF 56/1.2 XF \0\r\n".to_vec(),
+                b"DIRTY_MEM_RESIDUE\x07".to_vec(),
+            ],
+        );
+        assert_eq!(
+            extract_clean_exif_string(&field).as_deref(),
+            Some("AF 56/1.2 XF")
+        );
+    }
+
+    #[test]
+    fn test_clean_exif_string_empty_or_all_nul_returns_none() {
+        let field = ascii_field(
+            Tag::LensModel,
+            vec![vec![], vec![0, 0], b"   \r\n".to_vec()],
+        );
+        assert_eq!(extract_clean_exif_string(&field), None);
+    }
+
+    #[test]
+    fn test_clean_exif_string_standard_lens_name() {
+        let field = ascii_field(Tag::LensModel, vec![b"XF33mmF1.4 R LM WR".to_vec()]);
+        assert_eq!(
+            extract_clean_exif_string(&field).as_deref(),
+            Some("XF33mmF1.4 R LM WR")
+        );
+    }
 }

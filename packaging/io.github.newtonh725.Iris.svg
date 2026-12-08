@@ -6,28 +6,20 @@
       <stop offset="100%" stop-color="#19191e"/>
     </linearGradient>
     <linearGradient id="rimGrad" x1="0" y1="22" x2="0" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8e8e98"/>
+      <stop offset="100%" stop-color="#484852"/>
+    </linearGradient>
+    <linearGradient id="irisRingGrad" x1="0" y1="31" x2="0" y2="97" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#FFC107"/>
       <stop offset="100%" stop-color="#FFB300"/>
     </linearGradient>
-    <linearGradient id="bladeA" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#3a3a42"/>
-      <stop offset="100%" stop-color="#242428"/>
+    <linearGradient id="diaphragmGrad" x1="36" y1="35" x2="92" y2="93" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFD54F"/>
+      <stop offset="45%" stop-color="#FFC107"/>
+      <stop offset="100%" stop-color="#FFB300"/>
     </linearGradient>
-    <linearGradient id="bladeB" x1="1" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#34343c"/>
-      <stop offset="100%" stop-color="#202024"/>
-    </linearGradient>
-    <radialGradient id="coatingYellow" cx="38%" cy="34%" r="58%">
-      <stop offset="0%" stop-color="#FFC107" stop-opacity="0.72"/>
-      <stop offset="65%" stop-color="#FFB300" stop-opacity="0.24"/>
-      <stop offset="100%" stop-color="#FFB300" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="coatingAmber" cx="68%" cy="68%" r="48%">
-      <stop offset="0%" stop-color="#FFB300" stop-opacity="0.58"/>
-      <stop offset="100%" stop-color="#FFB300" stop-opacity="0"/>
-    </radialGradient>
     <clipPath id="irisClip">
-      <circle cx="64" cy="64" r="31"/>
+      <circle cx="64" cy="64" r="32"/>
     </clipPath>
   </defs>
 
@@ -39,27 +31,12 @@
   <path d="M10 64 C26 34, 44 24, 64 24 C84 24, 102 34, 118 64 C102 94, 84 104, 64 104 C44 104, 26 94, 10 64 Z"
         fill="url(#almondGrad)" stroke="url(#rimGrad)" stroke-width="2.5"/>
 
-  <!-- Recessed iris housing -->
-  <circle cx="64" cy="64" r="33" fill="#181818" stroke="#FFB300" stroke-opacity="0.72" stroke-width="1.6"/>
+  <!-- Recessed dark iris housing with RAW Manager golden ring -->
+  <circle cx="64" cy="64" r="33" fill="#181818" stroke="url(#irisRingGrad)" stroke-width="2.2"/>
 
-  <!-- 6-blade photographic diaphragm -->
+  <!-- Exact RAW Manager photographic diaphragm (Material camera_rounded 0xf612) -->
   <g clip-path="url(#irisClip)">
-    <circle cx="64" cy="64" r="31" fill="#18181c"/>
-    <path d="M64 33 L95 33 L76 57 L57 46 Z" fill="url(#bladeA)" stroke="#141418" stroke-width="1.6"/>
-    <path d="M95 33 L95 69 L76 71 L76 49 Z" fill="url(#bladeB)" stroke="#141418" stroke-width="1.6"/>
-    <path d="M95 69 L64 95 L57 76 L76 66 Z" fill="url(#bladeA)" stroke="#141418" stroke-width="1.6"/>
-    <path d="M64 95 L33 95 L52 71 L71 82 Z" fill="url(#bladeB)" stroke="#141418" stroke-width="1.6"/>
-    <path d="M33 95 L33 59 L52 57 L52 79 Z" fill="url(#bladeA)" stroke="#141418" stroke-width="1.6"/>
-    <path d="M33 59 L64 33 L71 52 L52 62 Z" fill="url(#bladeB)" stroke="#141418" stroke-width="1.6"/>
+    <path d="M 69.13 38.37 C 69.52 37.58 69.13 36.39 68.08 36.26 C 60.71 35.21 53.22 37.05 47.17 41.52 C 46.65 41.92 46.52 42.70 46.91 43.36 L 55.32 57.95 C 55.85 58.87 57.16 58.87 57.82 57.95 L 69.13 38.37 Z M 90.03 53.75 C 87.27 46.78 81.88 41.26 75.04 38.23 C 74.38 37.97 73.73 38.23 73.33 38.89 L 64.92 53.48 C 64.39 54.40 65.05 55.59 66.10 55.59 L 88.71 55.59 C 89.77 55.59 90.42 54.67 90.03 53.75 Z M 90.29 58.35 L 72.94 58.35 C 71.89 58.35 71.10 59.53 71.62 60.45 L 83.59 81.22 C 84.11 82.01 85.30 82.14 85.95 81.48 C 90.82 75.31 92.92 67.29 91.74 59.66 C 91.61 58.87 90.95 58.35 90.29 58.35 Z M 42.05 46.65 C 37.18 52.69 35.08 60.71 36.26 68.47 C 36.39 69.13 37.05 69.65 37.71 69.65 L 55.06 69.65 C 56.11 69.65 56.90 68.47 56.38 67.55 L 44.41 46.78 C 43.89 45.99 42.70 45.86 42.05 46.65 Z M 37.97 74.25 C 40.73 81.22 46.12 86.74 52.96 89.77 C 53.62 90.03 54.27 89.77 54.67 89.11 L 63.08 74.52 C 63.61 73.60 62.95 72.41 61.90 72.41 L 39.29 72.41 C 38.23 72.41 37.58 73.33 37.97 74.25 Z M 59.92 91.74 C 67.29 92.79 74.78 90.95 80.69 86.48 C 81.35 86.08 81.48 85.30 81.09 84.64 L 72.68 70.05 C 72.15 69.13 70.84 69.13 70.18 70.05 L 58.87 89.63 C 58.48 90.42 58.87 91.61 59.92 91.74 Z"
+          fill="url(#diaphragmGrad)"/>
   </g>
-
-  <!-- Hexagonal dark aperture -->
-  <polygon points="64,51 75.3,57.5 75.3,70.5 64,77 52.7,70.5 52.7,57.5"
-           fill="#0c0c10" stroke="#FFC107" stroke-opacity="0.65" stroke-width="1.2"/>
-
-  <!-- Multi-coating optical reflections (RAW Manager yellow/amber) -->
-  <circle cx="64" cy="64" r="13" fill="url(#coatingYellow)"/>
-  <circle cx="64" cy="64" r="13" fill="url(#coatingAmber)"/>
-  <circle cx="58.5" cy="58.5" r="3.2" fill="#FFF8E1" fill-opacity="0.88"/>
-  <circle cx="70" cy="70.5" r="1.6" fill="#FFC107" fill-opacity="0.82"/>
 </svg>
