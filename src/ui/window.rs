@@ -11,10 +11,10 @@ use gtk4::{gdk, gio, glib};
 use libadwaita as adw;
 
 use crate::core::cache::ImageCache;
-use crate::core::config::AppConfig;
+use crate::core::config::{resolve_selected_target_dir, AppConfig};
 use crate::core::culling::{
-    copy_to_selected, move_to_selected, restore_from_trash, trash_asset, undo_selected_transfer,
-    UndoAction, UndoManager,
+    copy_to_target_dir, move_to_target_dir, restore_from_trash, trash_asset,
+    undo_selected_transfer, UndoAction, UndoManager,
 };
 use crate::core::decoder::decode_full_preview;
 use crate::core::scanner::{scan_path, SortOrder};
@@ -64,6 +64,7 @@ struct DecodeMsg {
 
 struct WindowState {
     folder: Option<PathBuf>,
+    selected_target_dir: Option<PathBuf>,
     store: gio::ListStore,
     filter: gtk::CustomFilter,
     filter_model: gtk::FilterListModel,
@@ -90,7 +91,10 @@ struct WindowState {
     counter_label: Option<gtk::Label>,
     kind_badge: Option<gtk::Label>,
     zoom_pill: Option<gtk::Label>,
+    filter_menu_btn: Option<gtk::MenuButton>,
     filter_btn_label: Option<gtk::Label>,
+    batch_dest_label: Option<gtk::Label>,
+    batch_reset_btn: Option<gtk::Button>,
     thumb_scale: Option<gtk::Scale>,
     zoom_bar: Option<Rc<IrisZoomBar>>,
     grid_toggle_btn: Option<gtk::ToggleButton>,
@@ -115,6 +119,7 @@ impl Default for WindowState {
         let (decode_tx, _) = async_channel::unbounded();
         Self {
             folder: None,
+            selected_target_dir: None,
             store,
             filter,
             filter_model,
@@ -141,7 +146,10 @@ impl Default for WindowState {
             counter_label: None,
             kind_badge: None,
             zoom_pill: None,
+            filter_menu_btn: None,
             filter_btn_label: None,
+            batch_dest_label: None,
+            batch_reset_btn: None,
             thumb_scale: None,
             zoom_bar: None,
             grid_toggle_btn: None,
@@ -280,10 +288,20 @@ impl IrisWindow {
     }
 
     fn build_ui(&self, cfg: &AppConfig) {
+        let select_folder_action = gio::SimpleAction::new("select-selected-folder", None);
+        let win_weak = self.downgrade();
+        select_folder_action.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                win.show_select_selected_folder_dialog();
+            }
+        });
+        self.add_action(&select_folder_action);
+
         let (decode_tx, decode_rx) = async_channel::unbounded::<DecodeMsg>();
         let (selection, cache) = {
             let mut st = self.imp().state.borrow_mut();
             st.decode_tx = decode_tx;
+            st.selected_target_dir = cfg.selected_target_dir.clone();
             (st.selection.clone(), Arc::clone(&st.cache))
         };
 
@@ -583,7 +601,7 @@ impl IrisWindow {
         });
 
         let (filter_menu_btn, filter_btn_label) = self.build_filter_menu();
-        let batch_menu_btn = self.build_batch_menu();
+        let (batch_menu_btn, batch_dest_label, batch_reset_btn) = self.build_batch_menu();
         let app_menu_btn = self.build_app_menu();
 
         header_bar.pack_end(&app_menu_btn);
@@ -632,7 +650,10 @@ impl IrisWindow {
             st.counter_label = Some(counter_label);
             st.kind_badge = Some(kind_badge);
             st.zoom_pill = Some(zoom_pill);
+            st.filter_menu_btn = Some(filter_menu_btn);
             st.filter_btn_label = Some(filter_btn_label);
+            st.batch_dest_label = Some(batch_dest_label);
+            st.batch_reset_btn = Some(batch_reset_btn);
             st.thumb_scale = Some(thumb_scale);
             st.zoom_bar = Some(zoom_bar);
             st.grid_toggle_btn = Some(grid_toggle_btn);
@@ -656,6 +677,7 @@ impl IrisWindow {
             }
         });
 
+        self.refresh_batch_dest_ui();
         self.setup_shortcuts();
         self.setup_drop_target();
         self.setup_fullscreen_motion();
@@ -680,6 +702,23 @@ impl IrisWindow {
             }
             if let Some(win) = win_weak.upgrade() {
                 win.show_open_folder_dialog();
+            }
+        });
+
+        let select_dest_btn = gtk::Button::with_label("Seleziona cartella SELEZIONATE…");
+        select_dest_btn.add_css_class("flat");
+        let win_weak = self.downgrade();
+        let pop_weak = popover.downgrade();
+        select_dest_btn.connect_clicked(move |_| {
+            if let Some(p) = pop_weak.upgrade() {
+                p.popdown();
+            }
+            if let Some(win) = win_weak.upgrade() {
+                let _ = gtk::prelude::WidgetExt::activate_action(
+                    &win,
+                    "win.select-selected-folder",
+                    None,
+                );
             }
         });
 
@@ -725,6 +764,7 @@ impl IrisWindow {
         });
 
         vbox.append(&open_folder_btn);
+        vbox.append(&select_dest_btn);
         vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         vbox.append(&shortcuts_btn);
         vbox.append(&update_btn);
@@ -779,6 +819,7 @@ impl IrisWindow {
                 .as_ref()
                 .map(|g| g.thumb_size() as u32)
                 .unwrap_or(210);
+            cfg.selected_target_dir = st.selected_target_dir.clone();
             let _ = cfg.save();
             glib::Propagation::Proceed
         });
@@ -832,7 +873,7 @@ impl IrisWindow {
         (menu_btn, lbl)
     }
 
-    fn build_batch_menu(&self) -> gtk::MenuButton {
+    fn build_batch_menu(&self) -> (gtk::MenuButton, gtk::Label, gtk::Button) {
         let popover = gtk::Popover::new();
         let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
         vbox.set_margin_top(6);
@@ -869,22 +910,78 @@ impl IrisWindow {
             vbox.append(&btn);
         }
 
+        vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+        let dest_lbl = gtk::Label::new(Some("Destinazione: ./Selezionate"));
+        dest_lbl.add_css_class("dim-label");
+        dest_lbl.add_css_class("caption");
+        dest_lbl.set_xalign(0.0);
+        dest_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        dest_lbl.set_max_width_chars(34);
+        dest_lbl.set_margin_start(8);
+        dest_lbl.set_margin_end(8);
+        dest_lbl.set_margin_top(2);
+        vbox.append(&dest_lbl);
+
+        let reset_btn = gtk::Button::with_label("Ripristina predefinita (Selezionate/)");
+        reset_btn.add_css_class("flat");
+        reset_btn.set_visible(false);
+        let win_weak = self.downgrade();
+        let pop_weak = popover.downgrade();
+        reset_btn.connect_clicked(move |_| {
+            if let Some(pop) = pop_weak.upgrade() {
+                pop.popdown();
+            }
+            if let Some(win) = win_weak.upgrade() {
+                win.reset_selected_target_dir();
+            }
+        });
+        vbox.append(&reset_btn);
+
         popover.set_child(Some(&vbox));
-        gtk::MenuButton::builder()
-            .icon_name("folder-copy-symbolic")
+        let menu_btn = gtk::MenuButton::builder()
+            .icon_name("edit-copy-symbolic")
             .popover(&popover)
             .tooltip_text("Azioni Selezionate/")
-            .build()
+            .build();
+        (menu_btn, dest_lbl, reset_btn)
+    }
+
+    fn refresh_batch_dest_ui(&self) {
+        let st = self.imp().state.borrow();
+        let (text, has_custom) = match st.selected_target_dir.as_ref() {
+            Some(path) if !path.as_os_str().is_empty() => {
+                (format!("Destinazione: {}", path.display()), true)
+            }
+            _ => ("Destinazione: ./Selezionate".to_string(), false),
+        };
+        if let Some(lbl) = &st.batch_dest_label {
+            lbl.set_text(&text);
+        }
+        if let Some(btn) = &st.batch_reset_btn {
+            btn.set_visible(has_custom);
+        }
     }
 
     fn set_filter_mode(&self, mode: FilterMode) {
-        let (filter, label_opt) = {
+        let (filter, label_opt, btn_opt) = {
             let mut st = self.imp().state.borrow_mut();
             st.filter_mode = mode;
-            (st.filter.clone(), st.filter_btn_label.clone())
+            (
+                st.filter.clone(),
+                st.filter_btn_label.clone(),
+                st.filter_menu_btn.clone(),
+            )
         };
         if let Some(lbl) = label_opt {
             lbl.set_text(mode.label());
+        }
+        if let Some(btn) = btn_opt {
+            if mode == FilterMode::All {
+                btn.remove_css_class("iris-filter-active");
+            } else {
+                btn.add_css_class("iris-filter-active");
+            }
         }
         filter.set_filter_func(move |obj| {
             let Some(po) = obj.downcast_ref::<PhotoObject>() else {
@@ -1448,13 +1545,21 @@ impl IrisWindow {
     }
 
     fn run_selected_transfer(&self, assets: Vec<PhotoAsset>, folder: PathBuf, move_files: bool) {
+        let custom_dir = self.imp().state.borrow().selected_target_dir.clone();
+        let dest_dir = resolve_selected_target_dir(&folder, custom_dir.as_deref());
+        let dest_label = dest_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| dest_dir.display().to_string());
+
         let (tx, rx) = async_channel::bounded(1);
         let assets_bg = assets.clone();
         std::thread::spawn(move || {
             let res = if move_files {
-                move_to_selected(&assets_bg, &folder)
+                move_to_target_dir(&assets_bg, &dest_dir)
             } else {
-                copy_to_selected(&assets_bg, &folder)
+                copy_to_target_dir(&assets_bg, &dest_dir)
             };
             let _ = tx.send_blocking(res);
         });
@@ -1508,12 +1613,12 @@ impl IrisWindow {
 
                     let verb = if move_files { "Spostate" } else { "Copiate" };
                     win.show_toast(&format!(
-                        "{verb} {} foto ({} file) in Selezionate/",
+                        "{verb} {} foto ({} file) in {dest_label}",
                         report.transferred_assets, report.transferred_files
                     ));
                 }
                 Ok(Err(e)) => {
-                    win.show_toast(&format!("Errore operazione Selezionate/: {e}"));
+                    win.show_toast(&format!("Errore operazione {dest_label}: {e}"));
                 }
                 Err(_) => {}
             }
@@ -2061,6 +2166,66 @@ impl IrisWindow {
                 }
             }
         });
+    }
+
+    fn show_select_selected_folder_dialog(&self) {
+        let mut builder = gtk::FileDialog::builder()
+            .title("Seleziona cartella SELEZIONATE")
+            .modal(true);
+
+        let initial_dir = {
+            let st = self.imp().state.borrow();
+            st.selected_target_dir
+                .as_ref()
+                .filter(|p| p.is_dir())
+                .cloned()
+                .or_else(|| st.folder.as_ref().filter(|p| p.is_dir()).cloned())
+        };
+        if let Some(dir) = initial_dir {
+            builder = builder.initial_folder(&gio::File::for_path(dir));
+        }
+
+        let dialog = builder.build();
+        let win_weak = self.downgrade();
+        dialog.select_folder(Some(self), gio::Cancellable::NONE, move |res| {
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            match res {
+                Ok(file) => {
+                    if let Some(path) = file.path() {
+                        win.imp().state.borrow_mut().selected_target_dir = Some(path.clone());
+                        let mut cfg = AppConfig::load_or_default();
+                        cfg.selected_target_dir = Some(path.clone());
+                        if let Err(e) = cfg.save() {
+                            win.show_toast(&format!(
+                                "Impossibile salvare la cartella SELEZIONATE: {e}"
+                            ));
+                        } else {
+                            win.refresh_batch_dest_ui();
+                            win.show_toast(&format!("Cartella SELEZIONATE: {}", path.display()));
+                        }
+                    }
+                }
+                Err(err) => {
+                    if !err.matches(gtk::DialogError::Dismissed) {
+                        win.show_toast(&format!("Impossibile selezionare la cartella: {err}"));
+                    }
+                }
+            }
+        });
+    }
+
+    fn reset_selected_target_dir(&self) {
+        self.imp().state.borrow_mut().selected_target_dir = None;
+        let mut cfg = AppConfig::load_or_default();
+        cfg.selected_target_dir = None;
+        if let Err(e) = cfg.save() {
+            self.show_toast(&format!("Errore salvataggio configurazione: {e}"));
+        } else {
+            self.refresh_batch_dest_ui();
+            self.show_toast("Ripristinata cartella predefinita Selezionate/");
+        }
     }
 
     fn show_toast(&self, message: &str) {

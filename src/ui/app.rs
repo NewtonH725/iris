@@ -13,6 +13,7 @@ const STYLE_CSS: &str = include_str!("style.css");
 const DEV_ICON_SCALABLE: &[u8] = include_bytes!("../../packaging/io.github.newtonh725.Iris.svg");
 const DEV_ICON_SYMBOLIC: &[u8] =
     include_bytes!("../../packaging/io.github.newtonh725.Iris-symbolic.svg");
+const FUNNEL_ICON_SYMBOLIC: &[u8] = include_bytes!("../../packaging/funnel-symbolic.svg");
 
 /// Launches the native GNOME Libadwaita GUI application.
 pub fn run_gui(initial_paths: Vec<PathBuf>) -> ExitCode {
@@ -90,7 +91,9 @@ fn ensure_dev_icon_theme() {
         return;
     };
     let theme = gtk::IconTheme::for_display(&display);
-    if theme.has_icon(APP_ID) {
+    let need_app_icon = !theme.has_icon(APP_ID);
+    let need_funnel_icon = !theme.has_icon("funnel-symbolic");
+    if !need_app_icon && !need_funnel_icon {
         return;
     }
 
@@ -102,17 +105,27 @@ fn ensure_dev_icon_theme() {
 
     let scalable_dir = base.join("hicolor/scalable/apps");
     let symbolic_dir = base.join("hicolor/symbolic/apps");
+    let actions_dir = base.join("hicolor/symbolic/actions");
     if std::fs::create_dir_all(&scalable_dir).is_ok()
         && std::fs::create_dir_all(&symbolic_dir).is_ok()
+        && std::fs::create_dir_all(&actions_dir).is_ok()
     {
-        let _ = std::fs::write(
-            scalable_dir.join("io.github.newtonh725.Iris.svg"),
-            DEV_ICON_SCALABLE,
-        );
-        let _ = std::fs::write(
-            symbolic_dir.join("io.github.newtonh725.Iris-symbolic.svg"),
-            DEV_ICON_SYMBOLIC,
-        );
+        if need_app_icon {
+            let _ = std::fs::write(
+                scalable_dir.join("io.github.newtonh725.Iris.svg"),
+                DEV_ICON_SCALABLE,
+            );
+            let _ = std::fs::write(
+                symbolic_dir.join("io.github.newtonh725.Iris-symbolic.svg"),
+                DEV_ICON_SYMBOLIC,
+            );
+        }
+        if need_funnel_icon {
+            let _ = std::fs::write(
+                actions_dir.join("funnel-symbolic.svg"),
+                FUNNEL_ICON_SYMBOLIC,
+            );
+        }
         theme.add_search_path(&base);
     }
 }

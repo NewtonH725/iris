@@ -37,8 +37,9 @@ def main() -> int:
     desktop_file = apps_dir / f"{APP_ID}.desktop"
     scalable_icon = data_home / "icons" / "hicolor" / "scalable" / "apps" / f"{APP_ID}.svg"
     symbolic_icon = data_home / "icons" / "hicolor" / "symbolic" / "apps" / f"{APP_ID}-symbolic.svg"
+    funnel_icon = data_home / "icons" / "hicolor" / "symbolic" / "actions" / "funnel-symbolic.svg"
 
-    for p in (local_bin, desktop_file, scalable_icon, symbolic_icon):
+    for p in (local_bin, desktop_file, scalable_icon, symbolic_icon, funnel_icon):
         remove_if_exists(p)
 
     if shutil.which("update-desktop-database"):

@@ -17,6 +17,7 @@ pub struct AppConfig {
     pub filmstrip_open: bool,
     pub grid_thumb_size: u32,
     pub check_updates_on_startup: bool,
+    pub selected_target_dir: Option<PathBuf>,
 }
 
 impl Default for AppConfig {
@@ -29,7 +30,17 @@ impl Default for AppConfig {
             filmstrip_open: false,
             grid_thumb_size: 210,
             check_updates_on_startup: true,
+            selected_target_dir: None,
         }
+    }
+}
+
+/// Resolves the target directory for "Selezionate" copy/move actions.
+/// Returns `custom_dir` when set and non-empty, otherwise `<source_dir>/Selezionate`.
+pub fn resolve_selected_target_dir(source_dir: &Path, custom_dir: Option<&Path>) -> PathBuf {
+    match custom_dir {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => source_dir.join(crate::core::culling::SELECTED_DIR_NAME),
     }
 }
 
@@ -123,10 +134,26 @@ mod tests {
             filmstrip_open: true,
             grid_thumb_size: 260,
             check_updates_on_startup: false,
+            selected_target_dir: Some(PathBuf::from("/tmp/iris_custom_selected")),
         };
         custom.save_to_path(&cfg_path).expect("save config");
         let loaded = AppConfig::load_from_path(&cfg_path);
         assert_eq!(loaded, custom);
+
+        // Legacy JSON missing `selected_target_dir` -> None
+        let legacy_json = r#"{
+            "window_width": 1200,
+            "window_height": 800,
+            "is_maximized": false,
+            "exif_panel_open": true,
+            "filmstrip_open": false,
+            "grid_thumb_size": 210,
+            "check_updates_on_startup": true
+        }"#;
+        fs::write(&cfg_path, legacy_json).expect("write legacy");
+        let legacy_loaded = AppConfig::load_from_path(&cfg_path);
+        assert_eq!(legacy_loaded.selected_target_dir, None);
+        assert!(legacy_loaded.exif_panel_open);
 
         // Corrupt JSON -> defaults
         fs::write(&cfg_path, b"{corrupt json").expect("write corrupt");
@@ -134,5 +161,22 @@ mod tests {
         assert_eq!(fallback, AppConfig::default());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_selected_target_dir() {
+        let src = Path::new("/photos/session_1");
+        assert_eq!(
+            resolve_selected_target_dir(src, None),
+            PathBuf::from("/photos/session_1/Selezionate")
+        );
+        assert_eq!(
+            resolve_selected_target_dir(src, Some(Path::new(""))),
+            PathBuf::from("/photos/session_1/Selezionate")
+        );
+        assert_eq!(
+            resolve_selected_target_dir(src, Some(Path::new("/mnt/backup/picks"))),
+            PathBuf::from("/mnt/backup/picks")
+        );
     }
 }

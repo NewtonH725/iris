@@ -87,7 +87,7 @@ pub fn copy_to_selected(
     assets: &[PhotoAsset],
     folder: &Path,
 ) -> IrisResult<SelectedTransferReport> {
-    transfer_to_selected(assets, folder, false)
+    copy_to_target_dir(assets, &folder.join(SELECTED_DIR_NAME))
 }
 
 /// Moves all associated files (`RAW + JPG + XMP`) of `assets` into `<folder>/Selezionate/`.
@@ -95,18 +95,34 @@ pub fn move_to_selected(
     assets: &[PhotoAsset],
     folder: &Path,
 ) -> IrisResult<SelectedTransferReport> {
-    transfer_to_selected(assets, folder, true)
+    move_to_target_dir(assets, &folder.join(SELECTED_DIR_NAME))
 }
 
-fn transfer_to_selected(
+/// Copies all associated files (`RAW + JPG + XMP`) of `assets` into an arbitrary `dest_dir`.
+pub fn copy_to_target_dir(
     assets: &[PhotoAsset],
-    folder: &Path,
+    dest_dir: &Path,
+) -> IrisResult<SelectedTransferReport> {
+    transfer_to_dir(assets, dest_dir, false)
+}
+
+/// Moves all associated files (`RAW + JPG + XMP`) of `assets` into an arbitrary `dest_dir`.
+pub fn move_to_target_dir(
+    assets: &[PhotoAsset],
+    dest_dir: &Path,
+) -> IrisResult<SelectedTransferReport> {
+    transfer_to_dir(assets, dest_dir, true)
+}
+
+fn transfer_to_dir(
+    assets: &[PhotoAsset],
+    dest_dir: &Path,
     move_files: bool,
 ) -> IrisResult<SelectedTransferReport> {
-    let dest_dir = folder.join(SELECTED_DIR_NAME);
     if !dest_dir.exists() {
-        fs::create_dir_all(&dest_dir)?;
+        fs::create_dir_all(dest_dir)?;
     }
+    let canon_dest = fs::canonicalize(dest_dir).ok();
 
     let mut report = SelectedTransferReport::default();
 
@@ -118,6 +134,17 @@ fn transfer_to_selected(
         let mut asset_touched = false;
 
         for src in paths {
+            if let (Some(ref c_dest), Some(src_parent)) = (&canon_dest, src.parent()) {
+                if let Ok(c_src_parent) = fs::canonicalize(src_parent) {
+                    if &c_src_parent == c_dest {
+                        return Err(IrisError::Culling(
+                            "La cartella di destinazione SELEZIONATE coincide con la cartella sorgente delle foto."
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+
             let Some(file_name) = src.file_name() else {
                 continue;
             };
@@ -356,6 +383,42 @@ mod tests {
         assert!(sel_dir.join("DSCF1002.RAF").exists());
         assert!(sel_dir.join("DSCF1002.JPG").exists());
         assert!(sel_dir.join("DSCF1002.xmp").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_copy_to_custom_target_dir_and_same_dir_guard() {
+        let dir = make_temp_dir("custom_target");
+        let custom_dest = dir.join("custom_picks");
+        let raw = dir.join("DSCF2001.RAF");
+        let xmp = dir.join("DSCF2001.xmp");
+        fs::write(&raw, b"raw-custom").expect("write raw");
+        fs::write(&xmp, b"<xmp/>").expect("write xmp");
+
+        let asset = PhotoAsset {
+            id: 0,
+            stem: "DSCF2001".to_string(),
+            raw_path: Some(raw.clone()),
+            jpg_path: None,
+            xmp_path: Some(xmp.clone()),
+            kind: AssetKind::RawOnly,
+            file_size_bytes: 16,
+            modified_ts: 0,
+            culling: CullingMetadata::default(),
+        };
+
+        let report = copy_to_target_dir(std::slice::from_ref(&asset), &custom_dest)
+            .expect("copy to custom dir");
+        assert_eq!(report.transferred_files, 2);
+        assert!(custom_dest.join("DSCF2001.RAF").exists());
+        assert!(custom_dest.join("DSCF2001.xmp").exists());
+        assert!(raw.exists());
+
+        // Same directory guard must reject self-copy
+        let err = copy_to_target_dir(std::slice::from_ref(&asset), &dir)
+            .expect_err("same dir should error");
+        assert!(err.to_string().contains("sorgente"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -101,6 +101,7 @@ def main() -> int:
     apps_dir = data_home / "applications"
     scalable_dir = data_home / "icons" / "hicolor" / "scalable" / "apps"
     symbolic_dir = data_home / "icons" / "hicolor" / "symbolic" / "apps"
+    actions_dir = data_home / "icons" / "hicolor" / "symbolic" / "actions"
 
     dst_bin = local_bin_dir / "iris"
     atomic_copy(src_bin, dst_bin, mode=0o755)
@@ -117,6 +118,13 @@ def main() -> int:
         symbolic_dir / f"{APP_ID}-symbolic.svg",
         mode=0o644,
     )
+    funnel_svg = packaging_dir / "funnel-symbolic.svg"
+    if funnel_svg.is_file():
+        atomic_copy(
+            funnel_svg,
+            actions_dir / "funnel-symbolic.svg",
+            mode=0o644,
+        )
     print(f"[OK] Installed icons into {data_home / 'icons' / 'hicolor'}")
 
     desktop_content = render_desktop_file(

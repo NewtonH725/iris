@@ -31,7 +31,8 @@ button.suggested-action:active {
 }
 
 .iris-header-overlay togglebutton:checked,
-headerbar togglebutton:checked {
+headerbar togglebutton:checked,
+.iris-filter-active {
     background-color: rgba(255, 193, 7, 0.20);
     color: #FFC107;
     border: 1px solid rgba(255, 193, 7, 0.48);
