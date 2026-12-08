@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::types::{IrisError, IrisResult};
 
-/// Persistent user preferences stored at `~/.config/iris/config.json`.
+/// Persistent user preferences stored at `~/.config/iris/config.json` on Linux
+/// and `%APPDATA%\iris\config.json` on Windows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -47,13 +48,30 @@ pub fn resolve_selected_target_dir(source_dir: &Path, custom_dir: Option<&Path>)
 }
 
 impl AppConfig {
-    /// Resolves `$XDG_CONFIG_HOME/iris/config.json` or `$HOME/.config/iris/config.json`.
+    /// Resolves `%APPDATA%\iris\config.json` on Windows, or
+    /// `$XDG_CONFIG_HOME/iris/config.json` / `$HOME/.config/iris/config.json` on Linux.
     pub fn default_path() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-        base.map(|b| b.join("iris").join("config.json"))
+        #[cfg(target_os = "windows")]
+        {
+            let base = std::env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("USERPROFILE")
+                        .filter(|v| !v.is_empty())
+                        .map(|u| PathBuf::from(u).join("AppData").join("Roaming"))
+                });
+            return base.map(|b| b.join("iris").join("config.json"));
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let base = std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+            base.map(|b| b.join("iris").join("config.json"))
+        }
     }
 
     /// Loads config from the default path, falling back to `Default` if missing or invalid.
@@ -172,11 +190,11 @@ mod tests {
         let src = Path::new("/photos/session_1");
         assert_eq!(
             resolve_selected_target_dir(src, None),
-            PathBuf::from("/photos/session_1/Selezionate")
+            src.join(crate::core::culling::SELECTED_DIR_NAME)
         );
         assert_eq!(
             resolve_selected_target_dir(src, Some(Path::new(""))),
-            PathBuf::from("/photos/session_1/Selezionate")
+            src.join(crate::core::culling::SELECTED_DIR_NAME)
         );
         assert_eq!(
             resolve_selected_target_dir(src, Some(Path::new("/mnt/backup/picks"))),

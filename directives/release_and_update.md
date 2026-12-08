@@ -2,29 +2,33 @@
 
 ## Convenzioni GitHub Releases
 - **Repository**: `NewtonH725/iris`
-- **Asset binario**: `iris-linux-x86_64.tar.gz` (contiene `iris` alla radice dell'archivio, più `io.github.newtonh725.Iris.svg` e `io.github.newtonh725.Iris-symbolic.svg`)
-- **Checksum**: `iris-linux-x86_64.tar.gz.sha256` (formato standard `sha256sum`: `<hex>  iris-linux-x86_64.tar.gz`)
+- **Asset Linux**:
+  - `iris-linux-x86_64.tar.gz` (contiene `iris` alla radice dell'archivio, più `io.github.newtonh725.Iris.svg` e `io.github.newtonh725.Iris-symbolic.svg`)
+  - `iris-linux-x86_64.tar.gz.sha256` (formato standard `<hex>  iris-linux-x86_64.tar.gz`)
+- **Asset Windows 11 (nessuna versione portable `.zip`)**:
+  - `Iris-Setup-x86_64.exe` (installer nativo Inno Setup 6 con runtime GTK4/Libadwaita/LibRaw UCRT64 completo)
+  - `Iris-Setup-x86_64.exe.sha256` (formato standard `<hex>  Iris-Setup-x86_64.exe`)
 - **Tag**: `vX.Y.Z` corrispondente a `version = "X.Y.Z"` in `Cargo.toml`.
 
-## Procedura di Release (`execution/prepare_release.py`)
+## Procedura di Release Multi-Piattaforma (`execution/prepare_release.py` + GitHub Actions)
 1. Assicurarsi che il working tree Git sia pulito e la versione in `Cargo.toml` sia aggiornata.
 2. Eseguire:
    ```bash
    python3 execution/prepare_release.py
    ```
 3. Lo script:
-   - Esegue `python3 execution/verify_build.py`.
+   - Esegue `python3 execution/verify_build.py` in locale.
    - Legge `version` da `Cargo.toml`.
-   - Impacchetta `target/release/iris` in `.tmp/iris-linux-x86_64.tar.gz`.
-   - Calcola `.tmp/iris-linux-x86_64.tar.gz.sha256`.
-   - Crea il tag annotato `vX.Y.Z` e lo pubblica con `gh release create`.
+   - Crea il tag annotato `vX.Y.Z` e fa push di `origin main` e `origin vX.Y.Z`.
+4. Il workflow `.github/workflows/release.yml`:
+   - **`build-linux` (`ubuntu-24.04`)**: verifica e compila `iris-linux-x86_64.tar.gz` + `.sha256`.
+   - **`build-windows` (`windows-latest`, MSYS2 `UCRT64`)**: genera `packaging/io.github.newtonh725.Iris.ico`, esegue `cargo test` e `cargo build --release`, raccoglie le DLL UCRT64 con `ntldd -R` (su `iris.exe`, helper e loader `gdk-pixbuf`), rigenera `loaders.cache`, compila schemi GLib e icone in `.tmp/win-staging/` e compila `packaging/iris.iss` con `ISCC.exe` generando `.tmp/Iris-Setup-x86_64.exe` + `.sha256`.
+   - **`publish-release`**: allega alla GitHub Release esclusivamente i 4 asset ufficiali (2 Linux + 2 Windows).
+5. Per la vecchia modalità di rilascio locale solo Linux, è disponibile il flag `python3 execution/prepare_release.py --local-only`.
 
 ## Flusso di Auto-Update in Spazio Utente (`src/core/updater.rs`)
-1. `check_for_updates()` interroga `https://api.github.com/repos/NewtonH725/iris/releases/latest` con `User-Agent: iris/<version>` e timeout di 5 secondi.
-2. Confronta il tag remoto (`vX.Y.Z` -> `X.Y.Z`) con `env!("CARGO_PKG_VERSION")` tramite `semver::Version`.
-3. `download_and_install_update()`:
-   - Crea la directory temporanea di staging **nella stessa directory del binario target** (es. `<exe_dir>/.iris-update-staging`) per garantire che `std::fs::rename` avvenga sullo stesso filesystem (evitando errori `EXDEV`).
-   - Scarica `iris-linux-x86_64.tar.gz` e `iris-linux-x86_64.tar.gz.sha256`.
-   - Verifica lo SHA256 dell'archivio prima di estrarre qualsiasi file; in caso di mismatch elimina lo staging e ritorna errore.
-   - Estrae `iris`, imposta permessi `0755` e sostituisce atomicamente il binario corrente via `std::fs::rename`.
-4. `restart_current_app()` rilancia il nuovo binario con gli stessi argomenti tramite `std::os::unix::process::CommandExt::exec`.
+1. All'avvio della GUI (`src/ui/app.rs`), `cleanup_old_update_files()` rimuove eventuali installer residui in `%TEMP%\iris-update\` (Windows).
+2. Se `config.check_updates_on_startup == true` (default `true` su Linux e Windows), `check_for_updates()` interroga in background `https://api.github.com/repos/NewtonH725/iris/releases/latest` con `User-Agent: iris/<version>` e timeout di 5 secondi, confrontando i tag SemVer e selezionando l'asset OS-specifico.
+3. `download_and_install_update_with_progress()` gira su thread worker senza bloccare il Main Thread GTK:
+   - **Linux**: scarica `.tar.gz` + `.sha256` in `<exe_dir>/.iris-update-staging`, verifica SHA256, estrae `iris` (`0755`), sostituisce atomicamente con `std::fs::rename` e riavvia via `CommandExt::exec`.
+   - **Windows**: scarica `Iris-Setup-x86_64.exe` + `.sha256` in `%TEMP%\iris-update\`, verifica obbligatoriamente lo SHA256 (cancellando il file scaricato in caso di mismatch), avvia `Iris-Setup-x86_64.exe` con `/VERYSILENT /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS /NORESTART /AUTOUPDATE=1` e chiude l'istanza corrente (`app.quit()` / `std::process::exit(0)`) così l'installer aggiorna i file e rilancia automaticamente la nuova versione di `iris.exe`.

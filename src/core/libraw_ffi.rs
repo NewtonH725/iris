@@ -2,9 +2,12 @@
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]
 
+#[cfg(not(target_os = "windows"))]
 use std::ffi::CString;
 use std::marker::PhantomData;
 use std::os::raw::c_int;
+#[cfg(target_os = "windows")]
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::NonNull;
 
@@ -15,10 +18,14 @@ mod bindings {
     include!(concat!(env!("OUT_DIR"), "/libraw_bindings.rs"));
 }
 
+#[cfg(not(target_os = "windows"))]
+use bindings::libraw_open_file;
+#[cfg(target_os = "windows")]
+use bindings::libraw_open_wfile;
 use bindings::{
     libraw_close, libraw_data_t, libraw_dcraw_clear_mem, libraw_dcraw_make_mem_image,
-    libraw_dcraw_make_mem_thumb, libraw_dcraw_process, libraw_init, libraw_open_file,
-    libraw_processed_image_t, libraw_unpack, libraw_unpack_thumb, LibRaw_image_formats,
+    libraw_dcraw_make_mem_thumb, libraw_dcraw_process, libraw_init, libraw_processed_image_t,
+    libraw_unpack, libraw_unpack_thumb, LibRaw_image_formats,
 };
 
 const MIN_THUMB_LONG_EDGE: u32 = 800;
@@ -57,7 +64,25 @@ impl LibRawHandle {
         })
     }
 
+    /// Opens a RAW file from disk using wide UTF-16 paths on Windows (`libraw_open_wfile`)
+    /// and UTF-8 C strings on Unix (`libraw_open_file`).
+    #[cfg(target_os = "windows")]
+    pub fn open_file(&mut self, path: &Path) -> IrisResult<()> {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        if wide.len() <= 1 || wide[..wide.len() - 1].contains(&0) {
+            return Err(IrisError::InvalidPath(path.display().to_string()));
+        }
+
+        let rc = unsafe { libraw_open_wfile(self.ptr.as_ptr(), wide.as_ptr()) };
+        check_rc(rc, "libraw_open_wfile")
+    }
+
     /// Opens a RAW file from disk.
+    #[cfg(not(target_os = "windows"))]
     pub fn open_file(&mut self, path: &Path) -> IrisResult<()> {
         let path_str = path
             .to_str()

@@ -1,0 +1,256 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux (Ubuntu x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install GTK4, Libadwaita, LibRaw, and Clang dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-4-dev libadwaita-1-dev libraw-dev libclang-dev
+
+      - name: Run deterministic verification and release build
+        run: python3 execution/verify_build.py
+
+      - name: Package Linux tar.gz and SHA256
+        run: |
+          mkdir -p .tmp
+          tar -czf .tmp/iris-linux-x86_64.tar.gz \
+            -C target/release iris \
+            -C "${GITHUB_WORKSPACE}/packaging" io.github.newtonh725.Iris.svg io.github.newtonh725.Iris-symbolic.svg
+          (cd .tmp && sha256sum iris-linux-x86_64.tar.gz > iris-linux-x86_64.tar.gz.sha256)
+          cat .tmp/iris-linux-x86_64.tar.gz.sha256
+
+      - name: Upload Linux release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-assets
+          path: |
+            .tmp/iris-linux-x86_64.tar.gz
+            .tmp/iris-linux-x86_64.tar.gz.sha256
+
+  build-windows:
+    name: Build Windows 11 Installer (UCRT64 x86_64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 UCRT64 toolchain and GTK4/LibRaw dependencies
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-libadwaita
+            mingw-w64-ucrt-x86_64-libraw
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-librsvg
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme
+            mingw-w64-ucrt-x86_64-imagemagick
+            mingw-w64-ucrt-x86_64-ntldd
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "windows-ucrt64"
+
+      - name: Generate multi-resolution Windows ICO from SVG
+        run: |
+          mkdir -p .tmp/ico-pngs
+          for sz in 16 32 48 64 128 256; do
+            rsvg-convert -w "$sz" -h "$sz" packaging/io.github.newtonh725.Iris.svg -o ".tmp/ico-pngs/iris_${sz}.png"
+          done
+          magick .tmp/ico-pngs/iris_16.png .tmp/ico-pngs/iris_32.png .tmp/ico-pngs/iris_48.png .tmp/ico-pngs/iris_64.png .tmp/ico-pngs/iris_128.png .tmp/ico-pngs/iris_256.png packaging/io.github.newtonh725.Iris.ico
+          ls -lh packaging/io.github.newtonh725.Iris.ico
+
+      - name: Run tests and release build (UCRT64)
+        env:
+          LIBCLANG_PATH: /ucrt64/bin
+          PKG_CONFIG_PATH: /ucrt64/lib/pkgconfig
+        run: |
+          cargo test
+          cargo build --release
+
+      - name: Assemble Windows staging directory with UCRT64 DLLs and GTK runtime
+        run: |
+          set -euo pipefail
+          STAGE=".tmp/win-staging"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+
+          cp target/release/iris.exe "$STAGE/"
+          for helper in gspawn-win64-helper.exe gspawn-win64-helper-console.exe gdbus.exe; do
+            if [ -f "/ucrt64/bin/$helper" ]; then
+              cp "/ucrt64/bin/$helper" "$STAGE/"
+            fi
+          done
+
+          # Copy gdk-pixbuf loaders (including SVG loader)
+          LOADERS_DST="$STAGE/lib/gdk-pixbuf-2.0/2.10.0/loaders"
+          mkdir -p "$LOADERS_DST"
+          cp /ucrt64/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.dll "$LOADERS_DST/"
+
+          # Resolve all UCRT64 DLL dependencies recursively for executables and pixbuf loaders
+          collect_ucrt_dlls() {
+            ntldd -R "$1" 2>/dev/null \
+              | awk -F'=> ' '/=>/{print $2}' \
+              | awk '{print $1}' \
+              | grep -vi '^not$' || true
+          }
+
+          {
+            collect_ucrt_dlls "$STAGE/iris.exe"
+            for exe in "$STAGE"/*.exe; do
+              collect_ucrt_dlls "$exe"
+            done
+            for loader in "$LOADERS_DST"/*.dll; do
+              collect_ucrt_dlls "$loader"
+            done
+          } | sort -u | while IFS= read -r raw_path; do
+            [ -z "$raw_path" ] && continue
+            unix_path=$(cygpath -u "$raw_path" 2>/dev/null || true)
+            case "$unix_path" in
+              /ucrt64/bin/*.dll)
+                if [ -f "$unix_path" ]; then
+                  cp -n "$unix_path" "$STAGE/"
+                fi
+                ;;
+            esac
+          done
+
+          # Regenerate gdk-pixbuf loaders.cache with relative paths
+          GDK_PIXBUF_MODULEDIR="/ucrt64/lib/gdk-pixbuf-2.0/2.10.0/loaders" gdk-pixbuf-query-loaders \
+            | sed -E 's|"[^"]*[/\\]loaders[/\\]([^"\\]+)"|"lib/gdk-pixbuf-2.0/2.10.0/loaders/\1"|g' \
+            > "$STAGE/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
+
+          # Compile GLib schemas
+          mkdir -p "$STAGE/share/glib-2.0/schemas"
+          cp /ucrt64/share/glib-2.0/schemas/* "$STAGE/share/glib-2.0/schemas/"
+          glib-compile-schemas "$STAGE/share/glib-2.0/schemas"
+
+          # Copy Adwaita & hicolor icon themes + Iris SVG icons and update caches
+          mkdir -p "$STAGE/share/icons"
+          cp -r /ucrt64/share/icons/Adwaita "$STAGE/share/icons/"
+          if [ -d /ucrt64/share/icons/hicolor ]; then
+            cp -r /ucrt64/share/icons/hicolor "$STAGE/share/icons/"
+          fi
+          mkdir -p "$STAGE/share/icons/hicolor/scalable/apps"
+          mkdir -p "$STAGE/share/icons/hicolor/symbolic/apps"
+          mkdir -p "$STAGE/share/icons/hicolor/scalable/actions"
+          cp packaging/io.github.newtonh725.Iris.svg "$STAGE/share/icons/hicolor/scalable/apps/"
+          cp packaging/io.github.newtonh725.Iris-symbolic.svg "$STAGE/share/icons/hicolor/symbolic/apps/"
+          cp packaging/funnel-symbolic.svg "$STAGE/share/icons/hicolor/scalable/actions/"
+
+          gtk4-update-icon-cache -f -t "$STAGE/share/icons/Adwaita"
+          if [ -f "$STAGE/share/icons/hicolor/index.theme" ]; then
+            gtk4-update-icon-cache -f -t "$STAGE/share/icons/hicolor"
+          fi
+
+      - name: Build Inno Setup installer and SHA256
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) {
+              $iscc = $defaultPath
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe not found after Inno Setup installation"
+          }
+
+          $cargo = Get-Content -Raw Cargo.toml
+          if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $version = $Matches[1]
+          } else {
+            throw "Unable to parse version from Cargo.toml"
+          }
+
+          & $iscc "/DMyAppVersion=$version" "/DStagingDir=..\.tmp\win-staging" "packaging\iris.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+
+          $setupExe = ".tmp\Iris-Setup-x86_64.exe"
+          if (-not (Test-Path $setupExe)) {
+            throw "Expected installer not found at $setupExe"
+          }
+
+          $hash = (Get-FileHash $setupExe -Algorithm SHA256).Hash.ToLower()
+          $line = "$hash  Iris-Setup-x86_64.exe`n"
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path ".tmp") "Iris-Setup-x86_64.exe.sha256"), $line, [System.Text.UTF8Encoding]::new($false))
+          Get-Content ".tmp\Iris-Setup-x86_64.exe.sha256"
+
+      - name: Upload Windows installer assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-assets
+          path: |
+            .tmp/Iris-Setup-x86_64.exe
+            .tmp/Iris-Setup-x86_64.exe.sha256
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download Linux assets
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-assets
+          path: release-assets
+
+      - name: Download Windows assets
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-assets
+          path: release-assets
+
+      - name: List release assets
+        run: ls -lh release-assets
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Iris ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            release-assets/iris-linux-x86_64.tar.gz
+            release-assets/iris-linux-x86_64.tar.gz.sha256
+            release-assets/Iris-Setup-x86_64.exe
+            release-assets/Iris-Setup-x86_64.exe.sha256

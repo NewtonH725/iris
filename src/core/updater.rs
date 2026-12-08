@@ -1,23 +1,50 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
+#[cfg(not(target_os = "windows"))]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(not(target_os = "windows"))]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+#[cfg(not(target_os = "windows"))]
 use flate2::read::GzDecoder;
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+#[cfg(not(target_os = "windows"))]
 use tar::Archive;
 
 use crate::core::types::{IrisError, IrisResult};
 
 pub const GITHUB_REPO: &str = "NewtonH725/iris";
-pub const ASSET_NAME: &str = "iris-linux-x86_64.tar.gz";
-pub const CHECKSUM_NAME: &str = "iris-linux-x86_64.tar.gz.sha256";
+
+pub const LINUX_ASSET_NAME: &str = "iris-linux-x86_64.tar.gz";
+pub const LINUX_CHECKSUM_NAME: &str = "iris-linux-x86_64.tar.gz.sha256";
+pub const WINDOWS_ASSET_NAME: &str = "Iris-Setup-x86_64.exe";
+pub const WINDOWS_CHECKSUM_NAME: &str = "Iris-Setup-x86_64.exe.sha256";
+
+#[cfg(not(target_os = "windows"))]
+pub const ASSET_NAME: &str = LINUX_ASSET_NAME;
+#[cfg(not(target_os = "windows"))]
+pub const CHECKSUM_NAME: &str = LINUX_CHECKSUM_NAME;
+
+#[cfg(target_os = "windows")]
+pub const ASSET_NAME: &str = WINDOWS_ASSET_NAME;
+#[cfg(target_os = "windows")]
+pub const CHECKSUM_NAME: &str = WINDOWS_CHECKSUM_NAME;
+
 const CHECK_TIMEOUT_SECS: u64 = 5;
+
+/// Returns `(asset_name, checksum_name)` for the given target OS.
+pub const fn release_asset_names(is_windows: bool) -> (&'static str, &'static str) {
+    if is_windows {
+        (WINDOWS_ASSET_NAME, WINDOWS_CHECKSUM_NAME)
+    } else {
+        (LINUX_ASSET_NAME, LINUX_CHECKSUM_NAME)
+    }
+}
 
 /// Metadata for an available GitHub Release update.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +71,27 @@ struct GitHubAssetDto {
     browser_download_url: String,
 }
 
+/// Removes leftover temporary update artifacts from previous update runs.
+/// On Windows, cleans `%TEMP%\iris-update\`.
+pub fn cleanup_old_update_files() {
+    #[cfg(target_os = "windows")]
+    {
+        cleanup_dir_if_exists(&windows_update_dir());
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_update_dir() -> PathBuf {
+    std::env::temp_dir().join("iris-update")
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn cleanup_dir_if_exists(dir: &Path) {
+    if dir.exists() {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
 /// Checks GitHub Releases for a newer version than `env!("CARGO_PKG_VERSION")`.
 /// Uses a 5-second timeout so offline launches are never blocked.
 pub fn check_for_updates() -> IrisResult<Option<ReleaseInfo>> {
@@ -64,9 +112,19 @@ pub fn check_for_updates() -> IrisResult<Option<ReleaseInfo>> {
     parse_release_if_newer(env!("CARGO_PKG_VERSION"), dto)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_release_if_newer(
     current_version_str: &str,
     dto: GitHubReleaseDto,
+) -> IrisResult<Option<ReleaseInfo>> {
+    parse_release_for_assets(current_version_str, dto, ASSET_NAME, CHECKSUM_NAME)
+}
+
+fn parse_release_for_assets(
+    current_version_str: &str,
+    dto: GitHubReleaseDto,
+    asset_name: &str,
+    checksum_name: &str,
 ) -> IrisResult<Option<ReleaseInfo>> {
     let current = Version::parse(current_version_str)
         .map_err(|e| IrisError::Updater(format!("Invalid local SemVer: {e}")))?;
@@ -82,16 +140,16 @@ fn parse_release_if_newer(
     let download_url = dto
         .assets
         .iter()
-        .find(|a| a.name == ASSET_NAME)
+        .find(|a| a.name == asset_name)
         .map(|a| a.browser_download_url.clone())
-        .ok_or_else(|| IrisError::Updater(format!("Release missing asset '{ASSET_NAME}'")))?;
+        .ok_or_else(|| IrisError::Updater(format!("Release missing asset '{asset_name}'")))?;
 
     let checksum_url = dto
         .assets
         .iter()
-        .find(|a| a.name == CHECKSUM_NAME)
+        .find(|a| a.name == checksum_name)
         .map(|a| a.browser_download_url.clone())
-        .ok_or_else(|| IrisError::Updater(format!("Release missing asset '{CHECKSUM_NAME}'")))?;
+        .ok_or_else(|| IrisError::Updater(format!("Release missing asset '{checksum_name}'")))?;
 
     Ok(Some(ReleaseInfo {
         version: remote.to_string(),
@@ -103,10 +161,7 @@ fn parse_release_if_newer(
     }))
 }
 
-/// Downloads the release archive and `.sha256` into a staging directory inside
-/// the target binary's parent directory (same filesystem for atomic `rename`),
-/// verifies SHA256 before extraction, extracts `iris`, sets `0755`, and
-/// atomically replaces the current executable.
+/// Downloads and applies the update for the current platform, reporting status messages.
 pub fn download_and_install_update<F>(info: &ReleaseInfo, mut progress_cb: F) -> IrisResult<()>
 where
     F: FnMut(&str),
@@ -114,7 +169,13 @@ where
     download_and_install_update_with_progress(info, |_, msg| progress_cb(msg))
 }
 
-/// Same as `download_and_install_update`, but reports `(fraction_0_to_1, status_message)`.
+/// Downloads and applies the update, reporting `(fraction_0_to_1, status_message)`:
+/// - **Linux**: downloads `.tar.gz` + `.sha256` into `<exe_dir>/.iris-update-staging`, verifies
+///   SHA256, extracts `iris` + icons, and atomically replaces the executable via `rename`.
+/// - **Windows**: downloads `Iris-Setup-x86_64.exe` + `.sha256` into `%TEMP%\iris-update\`,
+///   verifies SHA256 (deleting the file on mismatch), and launches the silent in-place installer
+///   with `/AUTOUPDATE=1`.
+#[cfg(not(target_os = "windows"))]
 pub fn download_and_install_update_with_progress<F>(
     info: &ReleaseInfo,
     mut progress_cb: F,
@@ -129,9 +190,7 @@ where
         .ok_or_else(|| IrisError::InvalidPath(current_exe.display().to_string()))?;
 
     let staging_dir = exe_dir.join(".iris-update-staging");
-    if staging_dir.exists() {
-        let _ = fs::remove_dir_all(&staging_dir);
-    }
+    cleanup_dir_if_exists(&staging_dir);
     fs::create_dir_all(&staging_dir)?;
 
     let res = install_into_target(&staging_dir, &current_exe, info, &mut progress_cb);
@@ -139,6 +198,54 @@ where
     res
 }
 
+#[cfg(target_os = "windows")]
+pub fn download_and_install_update_with_progress<F>(
+    info: &ReleaseInfo,
+    mut progress_cb: F,
+) -> IrisResult<()>
+where
+    F: FnMut(f64, &str),
+{
+    let update_dir = windows_update_dir();
+    cleanup_dir_if_exists(&update_dir);
+    fs::create_dir_all(&update_dir)?;
+
+    let installer_path = update_dir.join(ASSET_NAME);
+    let checksum_path = update_dir.join(CHECKSUM_NAME);
+
+    progress_cb(0.05, "Download checksum SHA256...");
+    download_to_file_with_progress(&info.checksum_url, &checksum_path, |_| {})?;
+    let expected_sha = parse_sha256_file(&fs::read_to_string(&checksum_path)?)?;
+
+    progress_cb(0.15, "Download installer Iris...");
+    download_to_file_with_progress(&info.download_url, &installer_path, |frac| {
+        if let Some(f) = frac {
+            let scaled = 0.15 + f.clamp(0.0, 1.0) * 0.65;
+            let pct = (f.clamp(0.0, 1.0) * 100.0).round() as u32;
+            progress_cb(scaled, &format!("Download installer Iris... {pct}%"));
+        }
+    })?;
+
+    progress_cb(0.85, "Verifica integrità SHA256...");
+    verify_file_sha256_or_delete(&installer_path, &expected_sha)?;
+
+    progress_cb(0.95, "Avvio installer silenzioso...");
+    Command::new(&installer_path)
+        .args([
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/CLOSEAPPLICATIONS",
+            "/NORESTART",
+            "/AUTOUPDATE=1",
+        ])
+        .spawn()
+        .map_err(|e| IrisError::Updater(format!("Impossibile avviare l'installer: {e}")))?;
+
+    progress_cb(1.0, "Installer avviato. Riavvio di Iris in corso...");
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
 fn install_into_target<F>(
     staging_dir: &Path,
     target_exe: &Path,
@@ -152,20 +259,20 @@ where
     let checksum_path = staging_dir.join(CHECKSUM_NAME);
 
     progress_cb(0.10, "Download checksum SHA256...");
-    download_to_file(&info.checksum_url, &checksum_path)?;
+    download_to_file_with_progress(&info.checksum_url, &checksum_path, |_| {})?;
     let expected_sha = parse_sha256_file(&fs::read_to_string(&checksum_path)?)?;
 
-    progress_cb(0.35, "Download archivio release...");
-    download_to_file(&info.download_url, &archive_path)?;
+    progress_cb(0.20, "Download archivio release...");
+    download_to_file_with_progress(&info.download_url, &archive_path, |frac| {
+        if let Some(f) = frac {
+            let scaled = 0.20 + f.clamp(0.0, 1.0) * 0.50;
+            let pct = (f.clamp(0.0, 1.0) * 100.0).round() as u32;
+            progress_cb(scaled, &format!("Download archivio release... {pct}%"));
+        }
+    })?;
 
     progress_cb(0.75, "Verifica integrità SHA256...");
-    let actual_sha = compute_file_sha256(&archive_path)?;
-    if actual_sha != expected_sha {
-        return Err(IrisError::ChecksumMismatch {
-            expected: expected_sha,
-            actual: actual_sha,
-        });
-    }
+    verify_file_sha256_or_delete(&archive_path, &expected_sha)?;
 
     progress_cb(0.88, "Estrazione binario...");
     let extracted = extract_release_assets_from_tar_gz(&archive_path, staging_dir)?;
@@ -180,12 +287,14 @@ where
     Ok(())
 }
 
+#[cfg(not(target_os = "windows"))]
 struct ExtractedReleaseAssets {
     binary: PathBuf,
     icon_scalable: Option<PathBuf>,
     icon_symbolic: Option<PathBuf>,
 }
 
+#[cfg(not(target_os = "windows"))]
 fn install_extracted_icons_if_local(extracted: &ExtractedReleaseAssets) {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return;
@@ -212,17 +321,47 @@ fn install_extracted_icons_if_local(extracted: &ExtractedReleaseAssets) {
     }
 }
 
-fn download_to_file(url: &str, dest: &Path) -> IrisResult<()> {
+fn download_to_file_with_progress<F>(url: &str, dest: &Path, mut on_progress: F) -> IrisResult<()>
+where
+    F: FnMut(Option<f64>),
+{
     let user_agent = format!("iris/{}", env!("CARGO_PKG_VERSION"));
     let resp = ureq::get(url)
         .set("User-Agent", &user_agent)
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(120))
         .call()
         .map_err(|e| IrisError::Updater(format!("Download failed ({url}): {e}")))?;
 
+    let total_len = resp
+        .header("Content-Length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n > 0);
+
     let mut reader = resp.into_reader();
     let mut out = File::create(dest)?;
-    std::io::copy(&mut reader, &mut out)?;
+    let mut buf = [0u8; 65536];
+    let mut downloaded: u64 = 0;
+    let mut last_reported_pct: i32 = -1;
+
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+        downloaded += n as u64;
+
+        if let Some(total) = total_len {
+            let frac = (downloaded as f64 / total as f64).min(1.0);
+            let pct = (frac * 100.0).floor() as i32;
+            if pct > last_reported_pct {
+                last_reported_pct = pct;
+                on_progress(Some(frac));
+            }
+        } else {
+            on_progress(None);
+        }
+    }
     out.flush()?;
     Ok(())
 }
@@ -259,6 +398,20 @@ pub fn compute_file_sha256(path: &Path) -> IrisResult<String> {
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Verifies `file_path` against `expected_sha`; deletes `file_path` on mismatch before returning `ChecksumMismatch`.
+pub fn verify_file_sha256_or_delete(file_path: &Path, expected_sha: &str) -> IrisResult<()> {
+    let actual_sha = compute_file_sha256(file_path)?;
+    if actual_sha != expected_sha.to_ascii_lowercase() {
+        let _ = fs::remove_file(file_path);
+        return Err(IrisError::ChecksumMismatch {
+            expected: expected_sha.to_string(),
+            actual: actual_sha,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
 fn extract_release_assets_from_tar_gz(
     archive_path: &Path,
     staging_dir: &Path,
@@ -307,7 +460,8 @@ fn extract_release_assets_from_tar_gz(
     })
 }
 
-/// Replaces the current process image with the updated binary and original CLI arguments.
+/// Replaces the current process image with the updated binary and original CLI arguments (Unix).
+#[cfg(not(target_os = "windows"))]
 pub fn restart_current_app() -> IrisResult<()> {
     let exe = std::env::current_exe()?;
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -318,6 +472,73 @@ pub fn restart_current_app() -> IrisResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("iris_updater_test_{name}_{nanos}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn test_os_specific_asset_selection() {
+        assert_eq!(
+            release_asset_names(false),
+            (
+                "iris-linux-x86_64.tar.gz",
+                "iris-linux-x86_64.tar.gz.sha256"
+            )
+        );
+        assert_eq!(
+            release_asset_names(true),
+            ("Iris-Setup-x86_64.exe", "Iris-Setup-x86_64.exe.sha256")
+        );
+
+        let dto = GitHubReleaseDto {
+            tag_name: "v1.4.0".to_string(),
+            body: Some("Windows installer".to_string()),
+            html_url: "https://github.com/NewtonH725/iris/releases/tag/v1.4.0".to_string(),
+            assets: vec![
+                GitHubAssetDto {
+                    name: LINUX_ASSET_NAME.to_string(),
+                    browser_download_url: "https://example.com/iris-linux-x86_64.tar.gz"
+                        .to_string(),
+                },
+                GitHubAssetDto {
+                    name: LINUX_CHECKSUM_NAME.to_string(),
+                    browser_download_url: "https://example.com/iris-linux-x86_64.tar.gz.sha256"
+                        .to_string(),
+                },
+                GitHubAssetDto {
+                    name: WINDOWS_ASSET_NAME.to_string(),
+                    browser_download_url: "https://example.com/Iris-Setup-x86_64.exe".to_string(),
+                },
+                GitHubAssetDto {
+                    name: WINDOWS_CHECKSUM_NAME.to_string(),
+                    browser_download_url: "https://example.com/Iris-Setup-x86_64.exe.sha256"
+                        .to_string(),
+                },
+            ],
+        };
+
+        let (win_asset, win_sha) = release_asset_names(true);
+        let win_info = parse_release_for_assets("1.3.0", dto, win_asset, win_sha)
+            .expect("parse windows release")
+            .expect("newer release");
+        assert_eq!(
+            win_info.download_url,
+            "https://example.com/Iris-Setup-x86_64.exe"
+        );
+        assert_eq!(
+            win_info.checksum_url,
+            "https://example.com/Iris-Setup-x86_64.exe.sha256"
+        );
+    }
 
     #[test]
     fn test_semver_comparison_newer_and_same() {
@@ -328,11 +549,11 @@ mod tests {
             assets: vec![
                 GitHubAssetDto {
                     name: ASSET_NAME.to_string(),
-                    browser_download_url: "https://example.com/iris.tar.gz".to_string(),
+                    browser_download_url: "https://example.com/asset".to_string(),
                 },
                 GitHubAssetDto {
                     name: CHECKSUM_NAME.to_string(),
-                    browser_download_url: "https://example.com/iris.tar.gz.sha256".to_string(),
+                    browser_download_url: "https://example.com/asset.sha256".to_string(),
                 },
             ],
         };
@@ -353,7 +574,7 @@ mod tests {
 
     #[test]
     fn test_parse_sha256_file() {
-        let valid = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  iris-linux-x86_64.tar.gz\n";
+        let valid = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Iris-Setup-x86_64.exe\n";
         let parsed = parse_sha256_file(valid).expect("valid sha");
         assert_eq!(
             parsed,
@@ -363,14 +584,41 @@ mod tests {
     }
 
     #[test]
+    fn test_verify_sha256_and_cleanup_old_update_files() {
+        let dir = make_temp_dir("sha_cleanup");
+        let payload = dir.join("Iris-Setup-x86_64.exe");
+        fs::write(&payload, b"iris-installer-bytes").expect("write payload");
+
+        let valid_sha = compute_file_sha256(&payload).expect("hash");
+        verify_file_sha256_or_delete(&payload, &valid_sha).expect("matching sha should pass");
+        assert!(payload.exists());
+
+        // Mismatch must delete the downloaded file and return ChecksumMismatch
+        let wrong_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+        let err =
+            verify_file_sha256_or_delete(&payload, wrong_sha).expect_err("mismatch should error");
+        assert!(matches!(err, IrisError::ChecksumMismatch { .. }));
+        assert!(!payload.exists());
+
+        // cleanup_dir_if_exists removes residual update directory; cleanup_old_update_files is safe to invoke
+        let residual = dir.join("iris-update");
+        fs::create_dir_all(&residual).expect("mkdir residual");
+        fs::write(residual.join("old.exe"), b"old").expect("write old");
+        cleanup_dir_if_exists(&residual);
+        assert!(!residual.exists());
+        cleanup_old_update_files();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
     fn test_extract_release_archive_layout() {
         use flate2::write::GzEncoder;
         use flate2::Compression;
         use tar::Builder;
 
-        let dir = std::env::temp_dir().join("iris_updater_archive_test");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("mkdir");
+        let dir = make_temp_dir("archive_layout");
         let tar_path = dir.join(ASSET_NAME);
 
         {

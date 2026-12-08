@@ -16,6 +16,7 @@ fn main() {
         .header_contents("wrapper.h", "#include <libraw/libraw.h>\n")
         .allowlist_function("libraw_init")
         .allowlist_function("libraw_open_file")
+        .allowlist_function("libraw_open_wfile")
         .allowlist_function("libraw_unpack_thumb")
         .allowlist_function("libraw_dcraw_make_mem_thumb")
         .allowlist_function("libraw_unpack")
@@ -40,4 +41,20 @@ fn main() {
     bindings
         .write_to_file(out_path.join("libraw_bindings.rs"))
         .expect("Impossibile scrivere libraw_bindings.rs");
+
+    #[cfg(target_os = "windows")]
+    {
+        let ico_path = std::path::Path::new("packaging/io.github.newtonh725.Iris.ico");
+        println!("cargo:rerun-if-changed={}", ico_path.display());
+        if ico_path.exists() {
+            let mut res = winresource::WindowsResource::new();
+            res.set_icon("packaging/io.github.newtonh725.Iris.ico");
+            res.set("ProductName", "Iris");
+            res.set("FileDescription", "Iris RAW Photo Viewer & Culling Tool");
+            res.set("CompanyName", "NewtonH725");
+            res.set("LegalCopyright", "GPL-3.0");
+            res.compile()
+                .expect("Impossibile compilare le risorse Windows (icona/metadati)");
+        }
+    }
 }

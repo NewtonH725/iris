@@ -23,6 +23,7 @@ pub fn run_gui(initial_paths: Vec<PathBuf>) -> ExitCode {
         .build();
 
     app.connect_startup(|app| {
+        crate::core::updater::cleanup_old_update_files();
         adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
         gtk::Window::set_default_icon_name(APP_ID);
         app.set_accels_for_action("win.show-guide", &["F1"]);

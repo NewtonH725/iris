@@ -47,7 +47,26 @@ pub fn trash_asset(asset: &PhotoAsset) -> IrisResult<TrashedRecord> {
     })
 }
 
-/// Restores trashed files from the FreeDesktop Trash matching `original_paths` (most recent first).
+/// Normalizes a path string for Windows Recycle Bin matching (case-insensitive, unified backslashes).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn normalize_windows_trash_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let trimmed = raw.strip_prefix("\\\\?\\").unwrap_or(&raw);
+    trimmed.to_lowercase()
+}
+
+fn trash_paths_match(a: &Path, b: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        normalize_windows_trash_path(a) == normalize_windows_trash_path(b)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        a == b
+    }
+}
+
+/// Restores trashed files from the system Trash matching `original_paths` (most recent first).
 pub fn restore_from_trash(original_paths: &[PathBuf]) -> IrisResult<()> {
     let items = trash::os_limited::list()
         .map_err(|e| IrisError::Culling(format!("Impossibile leggere il Cestino: {e}")))?;
@@ -56,7 +75,7 @@ pub fn restore_from_trash(original_paths: &[PathBuf]) -> IrisResult<()> {
     for orig in original_paths {
         let mut best: Option<trash::TrashItem> = None;
         for item in &items {
-            if item.original_path() == *orig {
+            if trash_paths_match(&item.original_path(), orig) {
                 let replace = match &best {
                     None => true,
                     Some(prev) => item.time_deleted >= prev.time_deleted,
@@ -421,5 +440,13 @@ mod tests {
         assert!(err.to_string().contains("sorgente"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_windows_trash_path_normalization() {
+        assert_eq!(
+            normalize_windows_trash_path(Path::new(r"\\?\C:\Users\Marco\Foto\DSCF0001.RAF")),
+            normalize_windows_trash_path(Path::new("c:/users/marco/foto/dscf0001.raf"))
+        );
     }
 }

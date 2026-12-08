@@ -3,8 +3,10 @@ use gtk4 as gtk;
 use gtk4::glib;
 use libadwaita as adw;
 
+#[cfg(not(target_os = "windows"))]
+use crate::core::updater::restart_current_app;
 use crate::core::updater::{
-    check_for_updates, download_and_install_update_with_progress, restart_current_app, ReleaseInfo,
+    check_for_updates, download_and_install_update_with_progress, ReleaseInfo,
 };
 
 enum ProgressMsg {
@@ -213,13 +215,26 @@ fn start_install_with_progress(
                     if let Some(dlg) = dlg_weak.upgrade() {
                         dlg.force_close();
                     }
-                    if let Some(win) = win_weak.upgrade() {
-                        win.close();
+                    #[cfg(target_os = "windows")]
+                    {
+                        if let Some(win) = win_weak.upgrade() {
+                            if let Some(app) = win.application() {
+                                app.quit();
+                            }
+                            win.close();
+                        }
+                        std::process::exit(0);
                     }
-                    if let Err(e) = restart_current_app() {
-                        tracing::error!("Restart after update failed: {e}");
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        if let Some(win) = win_weak.upgrade() {
+                            win.close();
+                        }
+                        if let Err(e) = restart_current_app() {
+                            tracing::error!("Restart after update failed: {e}");
+                        }
+                        break;
                     }
-                    break;
                 }
                 ProgressMsg::Done(Err(err_msg)) => {
                     if let Some(dlg) = dlg_weak.upgrade() {

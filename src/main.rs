@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -25,6 +30,9 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "windows")]
+    attach_parent_console_if_cli();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -43,6 +51,33 @@ fn main() -> ExitCode {
     }
 
     iris::ui::app::run_gui(cli.paths)
+}
+
+#[cfg(target_os = "windows")]
+fn attach_parent_console_if_cli() {
+    let has_cli_flag = std::env::args_os().skip(1).any(|arg| {
+        let s = arg.to_string_lossy();
+        s == "--bench"
+            || s.starts_with("--bench=")
+            || s == "--check-update"
+            || s == "--help"
+            || s == "-h"
+            || s == "--version"
+            || s == "-V"
+    });
+    if !has_cli_flag {
+        return;
+    }
+
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    #[allow(non_snake_case)]
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dwProcessId: u32) -> i32;
+    }
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
 }
 
 fn run_check_update() -> ExitCode {
