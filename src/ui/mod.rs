@@ -3,6 +3,7 @@ pub mod canvas;
 pub mod exif_panel;
 pub mod filmstrip;
 pub mod grid_view;
+pub mod guide_dialog;
 pub mod histogram_widget;
 pub mod photo_object;
 pub mod shortcuts_dialog;

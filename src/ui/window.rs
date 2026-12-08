@@ -24,6 +24,7 @@ use crate::ui::canvas::IrisCanvas;
 use crate::ui::exif_panel::{apply_kind_badge, format_exif_pill, ExifPanel};
 use crate::ui::filmstrip::IrisFilmstrip;
 use crate::ui::grid_view::IrisGridView;
+use crate::ui::guide_dialog::create_and_present_guide_dialog;
 use crate::ui::photo_object::PhotoObject;
 use crate::ui::shortcuts_dialog::show_shortcuts_dialog;
 use crate::ui::update_dialog::{spawn_manual_update_check, spawn_update_check};
@@ -31,6 +32,8 @@ use crate::ui::zoom_bar::IrisZoomBar;
 
 const SPINNER_DELAY_MS: u64 = 120;
 const FULLSCREEN_HIDE_MS: u64 = 2000;
+const FULLSCREEN_AUTOHIDE_DELAY: Duration = Duration::from_secs(5);
+const TOP_EDGE_TRIGGER_PX: f64 = 6.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum FilterMode {
@@ -76,6 +79,9 @@ struct WindowState {
     active_decode_asset_id: Option<usize>,
     spinner_timer: Option<glib::SourceId>,
     fullscreen_timer: Option<glib::SourceId>,
+    headerbar_hide_timer: Option<glib::SourceId>,
+    is_pointer_in_header: bool,
+    auto_hide_headerbar_fullscreen: bool,
     pill_enabled: bool,
     is_fullscreen: bool,
     entered_single_from_grid: bool,
@@ -91,8 +97,10 @@ struct WindowState {
     counter_label: Option<gtk::Label>,
     kind_badge: Option<gtk::Label>,
     zoom_pill: Option<gtk::Label>,
+    app_menu_btn: Option<gtk::MenuButton>,
     filter_menu_btn: Option<gtk::MenuButton>,
     filter_btn_label: Option<gtk::Label>,
+    batch_menu_btn: Option<gtk::MenuButton>,
     batch_dest_label: Option<gtk::Label>,
     batch_reset_btn: Option<gtk::Button>,
     thumb_scale: Option<gtk::Scale>,
@@ -108,6 +116,7 @@ struct WindowState {
     spinner_box: Option<gtk::Box>,
     spinner: Option<gtk::Spinner>,
     root_toolbar_view: Option<adw::ToolbarView>,
+    guide_dialog: Option<glib::WeakRef<adw::Dialog>>,
 }
 
 impl Default for WindowState {
@@ -131,6 +140,9 @@ impl Default for WindowState {
             active_decode_asset_id: None,
             spinner_timer: None,
             fullscreen_timer: None,
+            headerbar_hide_timer: None,
+            is_pointer_in_header: false,
+            auto_hide_headerbar_fullscreen: false,
             pill_enabled: true,
             is_fullscreen: false,
             entered_single_from_grid: false,
@@ -146,8 +158,10 @@ impl Default for WindowState {
             counter_label: None,
             kind_badge: None,
             zoom_pill: None,
+            app_menu_btn: None,
             filter_menu_btn: None,
             filter_btn_label: None,
+            batch_menu_btn: None,
             batch_dest_label: None,
             batch_reset_btn: None,
             thumb_scale: None,
@@ -163,6 +177,7 @@ impl Default for WindowState {
             spinner_box: None,
             spinner: None,
             root_toolbar_view: None,
+            guide_dialog: None,
         }
     }
 }
@@ -288,20 +303,14 @@ impl IrisWindow {
     }
 
     fn build_ui(&self, cfg: &AppConfig) {
-        let select_folder_action = gio::SimpleAction::new("select-selected-folder", None);
-        let win_weak = self.downgrade();
-        select_folder_action.connect_activate(move |_, _| {
-            if let Some(win) = win_weak.upgrade() {
-                win.show_select_selected_folder_dialog();
-            }
-        });
-        self.add_action(&select_folder_action);
+        self.register_window_actions(cfg);
 
         let (decode_tx, decode_rx) = async_channel::unbounded::<DecodeMsg>();
         let (selection, cache) = {
             let mut st = self.imp().state.borrow_mut();
             st.decode_tx = decode_tx;
             st.selected_target_dir = cfg.selected_target_dir.clone();
+            st.auto_hide_headerbar_fullscreen = cfg.auto_hide_headerbar_fullscreen;
             (st.selection.clone(), Arc::clone(&st.cache))
         };
 
@@ -650,8 +659,10 @@ impl IrisWindow {
             st.counter_label = Some(counter_label);
             st.kind_badge = Some(kind_badge);
             st.zoom_pill = Some(zoom_pill);
+            st.app_menu_btn = Some(app_menu_btn);
             st.filter_menu_btn = Some(filter_menu_btn);
             st.filter_btn_label = Some(filter_btn_label);
+            st.batch_menu_btn = Some(batch_menu_btn);
             st.batch_dest_label = Some(batch_dest_label);
             st.batch_reset_btn = Some(batch_reset_btn);
             st.thumb_scale = Some(thumb_scale);
@@ -684,97 +695,147 @@ impl IrisWindow {
         self.setup_close_persistence();
     }
 
-    fn build_app_menu(&self) -> gtk::MenuButton {
-        let popover = gtk::Popover::new();
-        let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        vbox.set_margin_top(6);
-        vbox.set_margin_bottom(6);
-        vbox.set_margin_start(6);
-        vbox.set_margin_end(6);
-
-        let open_folder_btn = gtk::Button::with_label("Apri cartella…");
-        open_folder_btn.add_css_class("flat");
+    fn register_window_actions(&self, cfg: &AppConfig) {
+        let open_folder_action = gio::SimpleAction::new("open-folder", None);
         let win_weak = self.downgrade();
-        let pop_weak = popover.downgrade();
-        open_folder_btn.connect_clicked(move |_| {
-            if let Some(p) = pop_weak.upgrade() {
-                p.popdown();
-            }
+        open_folder_action.connect_activate(move |_, _| {
             if let Some(win) = win_weak.upgrade() {
                 win.show_open_folder_dialog();
             }
         });
+        self.add_action(&open_folder_action);
 
-        let select_dest_btn = gtk::Button::with_label("Seleziona cartella SELEZIONATE…");
-        select_dest_btn.add_css_class("flat");
+        let select_folder_action = gio::SimpleAction::new("select-selected-folder", None);
         let win_weak = self.downgrade();
-        let pop_weak = popover.downgrade();
-        select_dest_btn.connect_clicked(move |_| {
-            if let Some(p) = pop_weak.upgrade() {
-                p.popdown();
-            }
+        select_folder_action.connect_activate(move |_, _| {
             if let Some(win) = win_weak.upgrade() {
-                let _ = gtk::prelude::WidgetExt::activate_action(
-                    &win,
-                    "win.select-selected-folder",
-                    None,
-                );
+                win.show_select_selected_folder_dialog();
             }
         });
+        self.add_action(&select_folder_action);
 
-        let shortcuts_btn = gtk::Button::with_label("Scorciatoie da tastiera");
-        shortcuts_btn.add_css_class("flat");
+        let auto_hide_action = gio::SimpleAction::new_stateful(
+            "auto-hide-headerbar-fullscreen",
+            None,
+            &cfg.auto_hide_headerbar_fullscreen.to_variant(),
+        );
         let win_weak = self.downgrade();
-        let pop_weak = popover.downgrade();
-        shortcuts_btn.connect_clicked(move |_| {
-            if let Some(p) = pop_weak.upgrade() {
-                p.popdown();
+        auto_hide_action.connect_activate(move |action, _| {
+            let current = action
+                .state()
+                .and_then(|v| v.get::<bool>())
+                .unwrap_or(false);
+            let next = !current;
+            action.set_state(&next.to_variant());
+
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            win.imp().state.borrow_mut().auto_hide_headerbar_fullscreen = next;
+
+            let mut updated = AppConfig::load_or_default();
+            updated.auto_hide_headerbar_fullscreen = next;
+            if let Err(e) = updated.save() {
+                win.show_toast(&format!("Errore salvataggio preferenza: {e}"));
             }
+
+            if win.is_fullscreen() {
+                if next {
+                    win.schedule_headerbar_hide_timer();
+                } else {
+                    win.cancel_headerbar_hide_timer();
+                    win.set_headerbar_revealed(true);
+                }
+            }
+        });
+        self.add_action(&auto_hide_action);
+
+        let guide_action = gio::SimpleAction::new("show-guide", None);
+        let win_weak = self.downgrade();
+        guide_action.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                win.show_guide_dialog();
+            }
+        });
+        self.add_action(&guide_action);
+
+        let shortcuts_action = gio::SimpleAction::new("show-shortcuts", None);
+        let win_weak = self.downgrade();
+        shortcuts_action.connect_activate(move |_, _| {
             if let Some(win) = win_weak.upgrade() {
                 show_shortcuts_dialog(win.upcast_ref::<adw::ApplicationWindow>());
             }
         });
+        self.add_action(&shortcuts_action);
 
-        let update_btn = gtk::Button::with_label("Controlla aggiornamenti");
-        update_btn.add_css_class("flat");
+        let updates_action = gio::SimpleAction::new("check-updates", None);
         let win_weak = self.downgrade();
-        let pop_weak = popover.downgrade();
-        update_btn.connect_clicked(move |_| {
-            if let Some(p) = pop_weak.upgrade() {
-                p.popdown();
-            }
+        updates_action.connect_activate(move |_, _| {
             if let Some(win) = win_weak.upgrade() {
                 if let Some(toasts) = win.imp().state.borrow().toast_overlay.clone() {
                     spawn_manual_update_check(win.upcast_ref::<adw::ApplicationWindow>(), &toasts);
                 }
             }
         });
+        self.add_action(&updates_action);
 
-        let about_btn = gtk::Button::with_label("Informazioni su Iris");
-        about_btn.add_css_class("flat");
+        let about_action = gio::SimpleAction::new("show-about", None);
         let win_weak = self.downgrade();
-        let pop_weak = popover.downgrade();
-        about_btn.connect_clicked(move |_| {
-            if let Some(p) = pop_weak.upgrade() {
-                p.popdown();
-            }
+        about_action.connect_activate(move |_, _| {
             if let Some(win) = win_weak.upgrade() {
                 win.show_about_dialog();
             }
         });
+        self.add_action(&about_action);
+    }
 
-        vbox.append(&open_folder_btn);
-        vbox.append(&select_dest_btn);
-        vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        vbox.append(&shortcuts_btn);
-        vbox.append(&update_btn);
-        vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        vbox.append(&about_btn);
+    fn show_guide_dialog(&self) {
+        if let Some(existing) = self
+            .imp()
+            .state
+            .borrow()
+            .guide_dialog
+            .as_ref()
+            .and_then(|w| w.upgrade())
+        {
+            let _ = existing;
+            return;
+        }
+        let dialog = create_and_present_guide_dialog(self.upcast_ref::<adw::ApplicationWindow>());
+        self.imp().state.borrow_mut().guide_dialog = Some(dialog.downgrade());
+    }
 
-        popover.set_child(Some(&vbox));
+    fn build_app_menu(&self) -> gtk::MenuButton {
+        let menu = gio::Menu::new();
+
+        let files_section = gio::Menu::new();
+        files_section.append(Some("Apri cartella…"), Some("win.open-folder"));
+        files_section.append(
+            Some("Seleziona cartella SELEZIONATE…"),
+            Some("win.select-selected-folder"),
+        );
+        menu.append_section(None, &files_section);
+
+        let view_section = gio::Menu::new();
+        view_section.append(
+            Some("Nascondi automaticamente barra dei menù se a schermo intero"),
+            Some("win.auto-hide-headerbar-fullscreen"),
+        );
+        menu.append_section(None, &view_section);
+
+        let help_section = gio::Menu::new();
+        help_section.append(Some("Guida"), Some("win.show-guide"));
+        help_section.append(Some("Scorciatoie da tastiera"), Some("win.show-shortcuts"));
+        help_section.append(Some("Controlla aggiornamenti"), Some("win.check-updates"));
+        menu.append_section(None, &help_section);
+
+        let about_section = gio::Menu::new();
+        about_section.append(Some("Informazioni su Iris"), Some("win.show-about"));
+        menu.append_section(None, &about_section);
+
         gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
-            .popover(&popover)
+            .menu_model(&menu)
             .tooltip_text("Menu applicazione")
             .build()
     }
@@ -794,6 +855,11 @@ impl IrisWindow {
 
     fn setup_close_persistence(&self) {
         self.connect_close_request(|win| {
+            win.cancel_headerbar_hide_timer();
+            if let Some(id) = win.imp().state.borrow_mut().fullscreen_timer.take() {
+                id.remove();
+            }
+
             let mut cfg = AppConfig::load_or_default();
             cfg.is_maximized = win.is_maximized();
             if !cfg.is_maximized && !win.is_fullscreen() {
@@ -820,6 +886,7 @@ impl IrisWindow {
                 .map(|g| g.thumb_size() as u32)
                 .unwrap_or(210);
             cfg.selected_target_dir = st.selected_target_dir.clone();
+            cfg.auto_hide_headerbar_fullscreen = st.auto_hide_headerbar_fullscreen;
             let _ = cfg.save();
             glib::Propagation::Proceed
         });
@@ -1805,17 +1872,20 @@ impl IrisWindow {
     }
 
     fn toggle_fullscreen(&self) {
-        let currently_fs = self.imp().state.borrow().is_fullscreen;
-        if currently_fs {
+        if self.is_fullscreen() || self.imp().state.borrow().is_fullscreen {
             self.exit_fullscreen();
         } else {
             self.imp().state.borrow_mut().is_fullscreen = true;
             self.fullscreen();
             self.arm_fullscreen_hide_timer();
+            if self.imp().state.borrow().auto_hide_headerbar_fullscreen {
+                self.schedule_headerbar_hide_timer();
+            }
         }
     }
 
     fn exit_fullscreen(&self) {
+        self.cancel_headerbar_hide_timer();
         {
             let mut st = self.imp().state.borrow_mut();
             st.is_fullscreen = false;
@@ -1824,15 +1894,62 @@ impl IrisWindow {
             }
         }
         self.unfullscreen();
+        self.set_headerbar_revealed(true);
         self.set_chrome_visible(true);
+    }
+
+    fn set_headerbar_revealed(&self, revealed: bool) {
+        let toolbar_opt = self.imp().state.borrow().root_toolbar_view.clone();
+        if let Some(toolbar) = toolbar_opt {
+            toolbar.set_reveal_top_bars(revealed);
+        }
+    }
+
+    fn cancel_headerbar_hide_timer(&self) {
+        if let Some(id) = self.imp().state.borrow_mut().headerbar_hide_timer.take() {
+            id.remove();
+        }
+    }
+
+    fn has_open_headerbar_popover(&self) -> bool {
+        let st = self.imp().state.borrow();
+        st.app_menu_btn.as_ref().is_some_and(|b| b.is_active())
+            || st.filter_menu_btn.as_ref().is_some_and(|b| b.is_active())
+            || st.batch_menu_btn.as_ref().is_some_and(|b| b.is_active())
+    }
+
+    fn schedule_headerbar_hide_timer(&self) {
+        self.cancel_headerbar_hide_timer();
+        let eligible = {
+            let st = self.imp().state.borrow();
+            self.is_fullscreen() && st.auto_hide_headerbar_fullscreen && !st.is_pointer_in_header
+        } && !self.has_open_headerbar_popover();
+
+        if !eligible {
+            return;
+        }
+
+        let win_weak = self.downgrade();
+        let timer_id = glib::timeout_add_local_once(FULLSCREEN_AUTOHIDE_DELAY, move || {
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            let should_hide = {
+                let mut st = win.imp().state.borrow_mut();
+                st.headerbar_hide_timer = None;
+                win.is_fullscreen() && st.auto_hide_headerbar_fullscreen && !st.is_pointer_in_header
+            } && !win.has_open_headerbar_popover();
+
+            if should_hide {
+                win.set_headerbar_revealed(false);
+            }
+        });
+        self.imp().state.borrow_mut().headerbar_hide_timer = Some(timer_id);
     }
 
     fn set_chrome_visible(&self, visible: bool) {
         let st = self.imp().state.borrow();
         for w in [
-            st.header_bar
-                .as_ref()
-                .map(|w| w.upcast_ref::<gtk::Widget>()),
             st.prev_btn.as_ref().map(|w| w.upcast_ref::<gtk::Widget>()),
             st.next_btn.as_ref().map(|w| w.upcast_ref::<gtk::Widget>()),
             st.pill_box.as_ref().map(|w| w.upcast_ref::<gtk::Widget>()),
@@ -1851,7 +1968,6 @@ impl IrisWindow {
         }
 
         if let Some(toolbar) = &st.root_toolbar_view {
-            toolbar.set_reveal_top_bars(visible);
             if visible {
                 toolbar.set_cursor(None);
             } else if let Some(none_cursor) = gdk::Cursor::from_name("none", None) {
@@ -1861,7 +1977,7 @@ impl IrisWindow {
     }
 
     fn arm_fullscreen_hide_timer(&self) {
-        if !self.imp().state.borrow().is_fullscreen {
+        if !self.is_fullscreen() && !self.imp().state.borrow().is_fullscreen {
             return;
         }
         {
@@ -1881,7 +1997,7 @@ impl IrisWindow {
                 let still_fs = {
                     let mut st = win.imp().state.borrow_mut();
                     st.fullscreen_timer = None;
-                    st.is_fullscreen
+                    win.is_fullscreen() || st.is_fullscreen
                 };
                 if still_fs {
                     win.set_chrome_visible(false);
@@ -1891,18 +2007,120 @@ impl IrisWindow {
     }
 
     fn setup_fullscreen_motion(&self) {
+        // 1. Track pointer inside HeaderBar to pause auto-hide while interacting
+        if let Some(hb) = self.imp().state.borrow().header_bar.clone() {
+            let hb_motion = gtk::EventControllerMotion::new();
+            let win_weak = self.downgrade();
+            hb_motion.connect_enter(move |_, _, _| {
+                if let Some(win) = win_weak.upgrade() {
+                    win.imp().state.borrow_mut().is_pointer_in_header = true;
+                    win.cancel_headerbar_hide_timer();
+                }
+            });
+            let win_weak = self.downgrade();
+            hb_motion.connect_motion(move |_, _, _| {
+                if let Some(win) = win_weak.upgrade() {
+                    win.imp().state.borrow_mut().is_pointer_in_header = true;
+                    win.cancel_headerbar_hide_timer();
+                }
+            });
+            let win_weak = self.downgrade();
+            hb_motion.connect_leave(move |_| {
+                if let Some(win) = win_weak.upgrade() {
+                    win.imp().state.borrow_mut().is_pointer_in_header = false;
+                    win.schedule_headerbar_hide_timer();
+                }
+            });
+            hb.add_controller(hb_motion);
+        }
+
+        // 2. Pause HeaderBar auto-hide while any HeaderBar popover/menu is open
+        let menu_btns = {
+            let st = self.imp().state.borrow();
+            [
+                st.app_menu_btn.clone(),
+                st.filter_menu_btn.clone(),
+                st.batch_menu_btn.clone(),
+            ]
+        };
+        for btn in menu_btns.into_iter().flatten() {
+            let win_weak = self.downgrade();
+            btn.connect_active_notify(move |b| {
+                if let Some(win) = win_weak.upgrade() {
+                    if b.is_active() {
+                        win.cancel_headerbar_hide_timer();
+                    } else {
+                        win.schedule_headerbar_hide_timer();
+                    }
+                }
+            });
+        }
+
+        // 3. Capture pointer motion across the entire window for top-edge HeaderBar trigger
         let motion = gtk::EventControllerMotion::new();
-        let win_weak = self.downgrade();
-        motion.connect_motion(move |_, _, _| {
-            if let Some(win) = win_weak.upgrade() {
-                if win.imp().state.borrow().is_fullscreen {
-                    win.arm_fullscreen_hide_timer();
+        motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let handle_motion = {
+            let win_weak = self.downgrade();
+            move |y: f64| {
+                let Some(win) = win_weak.upgrade() else {
+                    return;
+                };
+                if !win.is_fullscreen() && !win.imp().state.borrow().is_fullscreen {
+                    return;
+                }
+                win.arm_fullscreen_hide_timer();
+
+                let (auto_hide, toolbar_opt) = {
+                    let st = win.imp().state.borrow();
+                    (
+                        st.auto_hide_headerbar_fullscreen,
+                        st.root_toolbar_view.clone(),
+                    )
+                };
+                if auto_hide && y <= TOP_EDGE_TRIGGER_PX {
+                    if let Some(toolbar) = toolbar_opt {
+                        if !toolbar.reveals_top_bars() {
+                            toolbar.set_reveal_top_bars(true);
+                        }
+                    }
+                    win.schedule_headerbar_hide_timer();
                 }
             }
-        });
+        };
+        let hm_enter = handle_motion.clone();
+        motion.connect_enter(move |_, _, y| hm_enter(y));
+        motion.connect_motion(move |_, _, y| handle_motion(y));
         if let Some(toolbar) = self.imp().state.borrow().root_toolbar_view.as_ref() {
             toolbar.add_controller(motion);
         }
+
+        // 4. Sync with external/WM fullscreen transitions
+        self.connect_fullscreened_notify(|win| {
+            let is_fs = win.is_fullscreen();
+            let auto_hide = {
+                let mut st = win.imp().state.borrow_mut();
+                st.is_fullscreen = is_fs;
+                st.auto_hide_headerbar_fullscreen
+            };
+            if is_fs {
+                if let Some(toolbar) = win.imp().state.borrow().root_toolbar_view.as_ref() {
+                    toolbar.set_extend_content_to_top_edge(true);
+                }
+                win.arm_fullscreen_hide_timer();
+                if auto_hide {
+                    win.schedule_headerbar_hide_timer();
+                } else {
+                    win.set_headerbar_revealed(true);
+                }
+            } else {
+                win.cancel_headerbar_hide_timer();
+                if let Some(id) = win.imp().state.borrow_mut().fullscreen_timer.take() {
+                    id.remove();
+                }
+                win.set_headerbar_revealed(true);
+                win.set_chrome_visible(true);
+            }
+        });
     }
 
     fn setup_shortcuts(&self) {

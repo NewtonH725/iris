@@ -46,6 +46,7 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
     add_shortcut_row(&cull_group, "Copia coppia in Selezionate/", "<Shift>c");
     add_shortcut_row(&cull_group, "Sposta coppia in Selezionate/", "<Shift>m");
     add_shortcut_row(&cull_group, "Annulla ultima azione", "<Control>z");
+    add_shortcut_row(&cull_group, "Guida interattiva", "F1");
     add_shortcut_row(&cull_group, "Scorciatoie da tastiera", "question");
     page.add(&cull_group);
 

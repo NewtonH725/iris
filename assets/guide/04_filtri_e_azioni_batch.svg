@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500" width="800" height="500">
+  <rect x="12" y="10" width="776" height="480" rx="14" fill="#121212" stroke="#38383c" stroke-width="1.5"/>
+
+  <!-- HeaderBar bar -->
+  <rect x="13" y="11" width="774" height="52" rx="13" fill="#1c1c1e"/>
+
+  <!-- Active Filter button (funnel-symbolic) -->
+  <rect x="330" y="21" width="122" height="32" rx="8" fill="#FFC107" fill-opacity="0.2" stroke="#FFC107" stroke-opacity="0.6"/>
+  <path d="M343 29 H357 L351.5 35.5 V42 L348.5 43.5 V35.5 Z" fill="#FFC107"/>
+  <text x="366" y="42" fill="#FFC107" font-family="sans-serif" font-size="12" font-weight="700">Solo Picked</text>
+
+  <!-- Copy / Azioni Selezionate button (edit-copy-symbolic) -->
+  <rect x="466" y="21" width="36" height="32" rx="8" fill="#2c2c30" stroke="#ffffff" stroke-opacity="0.16"/>
+  <rect x="476" y="28" width="10" height="12" rx="1.5" fill="none" stroke="#e5e7eb" stroke-width="1.5"/>
+  <rect x="481" y="33" width="10" height="12" rx="1.5" fill="#2c2c30" stroke="#e5e7eb" stroke-width="1.5"/>
+
+  <!-- Filter Popover -->
+  <rect x="120" y="76" width="250" height="240" rx="12" fill="#242428" stroke="#ffffff" stroke-opacity="0.14"/>
+  <g font-family="sans-serif" font-size="13">
+    <text x="142" y="108" fill="#d1d5db">Tutte</text>
+    <rect x="130" y="120" width="230" height="32" rx="7" fill="#FFC107" fill-opacity="0.2"/>
+    <text x="142" y="141" fill="#FFC107" font-weight="700">Solo Picked</text>
+    <text x="142" y="176" fill="#d1d5db">Nascondi Scartate</text>
+    <text x="142" y="212" fill="#d1d5db">★ ≥ 1</text>
+    <text x="142" y="248" fill="#d1d5db">★ ≥ 3</text>
+    <text x="142" y="284" fill="#d1d5db">★ = 5</text>
+  </g>
+
+  <!-- Batch Actions Popover -->
+  <rect x="414" y="76" width="330" height="240" rx="12" fill="#242428" stroke="#ffffff" stroke-opacity="0.14"/>
+  <g font-family="sans-serif" font-size="12.5">
+    <text x="434" y="110" fill="#f3f4f6">Copia tutte le Picked in Selezionate/</text>
+    <text x="434" y="148" fill="#f3f4f6">Sposta tutte le Picked in Selezionate/</text>
+    <text x="434" y="186" fill="#f3f4f6">Copia foto con ≥ 3 stelle in Selezionate/</text>
+    <line x1="428" y1="208" x2="730" y2="208" stroke="#ffffff" stroke-opacity="0.1"/>
+    <text x="434" y="236" fill="#9ca3af" font-size="11">Destinazione: /Foto/Selezionate</text>
+    <text x="434" y="274" fill="#FFC107" font-size="12">Ripristina predefinita (Selezionate/)</text>
+  </g>
+
+  <!-- Bottom summary banner -->
+  <rect x="120" y="346" width="624" height="106" rx="12" fill="#1c1c1e" stroke="#ffffff" stroke-opacity="0.1"/>
+  <text x="146" y="382" fill="#FFC107" font-family="sans-serif" font-size="13" font-weight="700">Trasferimento sicuro in background</text>
+  <text x="146" y="408" fill="#d1d5db" font-family="sans-serif" font-size="12">• Copia o sposta automaticamente l'intera coppia RAW + JPG + XMP</text>
+  <text x="146" y="430" fill="#d1d5db" font-family="sans-serif" font-size="12">• Salta file identici ed evita sovrascritture silenziose (_1, _2...)</text>
+
+  <!-- Callouts -->
+  <g font-family="sans-serif" font-weight="700" font-size="13">
+    <circle cx="318" cy="37" r="13" fill="#FFC107" stroke="#121212" stroke-width="2"/>
+    <text x="318" y="42" text-anchor="middle" fill="#121212">1</text>
+
+    <circle cx="516" cy="37" r="13" fill="#FFC107" stroke="#121212" stroke-width="2"/>
+    <text x="516" y="42" text-anchor="middle" fill="#121212">2</text>
+
+    <circle cx="722" cy="366" r="13" fill="#FFC107" stroke="#121212" stroke-width="2"/>
+    <text x="722" y="371" text-anchor="middle" fill="#121212">3</text>
+  </g>
+</svg>

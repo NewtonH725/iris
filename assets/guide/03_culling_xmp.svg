@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500" width="800" height="500">
+  <rect x="12" y="10" width="776" height="480" rx="14" fill="#121212" stroke="#38383c" stroke-width="1.5"/>
+
+  <!-- Grid cards illustrating Picked, Selected, Rejected -->
+  <g>
+    <!-- Card 1: Picked + Selected -->
+    <rect x="44" y="48" width="218" height="226" rx="12" fill="#1c1c1e" stroke="#22c55e" stroke-width="2.5"/>
+    <rect x="40" y="44" width="226" height="234" rx="14" fill="none" stroke="#FFC107" stroke-width="2"/>
+    <rect x="56" y="60" width="194" height="172" rx="6" fill="#273244"/>
+    <circle cx="72" cy="76" r="9" fill="#22c55e"/>
+    <text x="72" y="80" text-anchor="middle" fill="#052e16" font-family="sans-serif" font-size="10" font-weight="700">●</text>
+    <rect x="206" y="66" width="36" height="18" rx="5" fill="#FFC107" fill-opacity="0.22" stroke="#FFC107" stroke-opacity="0.5"/>
+    <text x="224" y="78" text-anchor="middle" fill="#FFC107" font-family="sans-serif" font-size="10" font-weight="700">RAW</text>
+    <text x="60" y="256" fill="#e5e7eb" font-family="sans-serif" font-size="11">DSCF1001</text>
+    <text x="246" y="256" text-anchor="end" fill="#FFC107" font-family="sans-serif" font-size="12">★★★★★</text>
+
+    <!-- Card 2: Unflagged with stars -->
+    <rect x="291" y="48" width="218" height="226" rx="12" fill="#1c1c1e" stroke="#ffffff" stroke-opacity="0.1" stroke-width="2"/>
+    <rect x="303" y="60" width="194" height="172" rx="6" fill="#2d3748"/>
+    <text x="307" y="256" fill="#e5e7eb" font-family="sans-serif" font-size="11">DSCF1002</text>
+    <text x="493" y="256" text-anchor="end" fill="#FFC107" font-family="sans-serif" font-size="12">★★★</text>
+
+    <!-- Card 3: Rejected -->
+    <rect x="538" y="48" width="218" height="226" rx="12" fill="#1c1c1e" stroke="#ef4444" stroke-width="2.5"/>
+    <rect x="550" y="60" width="194" height="172" rx="6" fill="#23252a" fill-opacity="0.6"/>
+    <circle cx="566" cy="76" r="9" fill="#ef4444"/>
+    <text x="566" y="80" text-anchor="middle" fill="#ffffff" font-family="sans-serif" font-size="10" font-weight="700">✕</text>
+    <text x="554" y="256" fill="#9ca3af" font-family="sans-serif" font-size="11">DSCF1003</text>
+  </g>
+
+  <!-- Synchronized XMP non-destructive diagram -->
+  <rect x="44" y="314" width="712" height="142" rx="12" fill="#1c1c1e" stroke="#ffffff" stroke-opacity="0.1"/>
+  <text x="68" y="344" fill="#FFC107" font-family="sans-serif" font-size="13" font-weight="700">Salvataggio atomico non distruttivo (.xmp)</text>
+
+  <rect x="68" y="366" width="170" height="62" rx="8" fill="#141416" stroke="#22c55e" stroke-opacity="0.5"/>
+  <text x="153" y="393" text-anchor="middle" fill="#e5e7eb" font-family="monospace" font-size="12" font-weight="700">DSCF1001.RAF</text>
+  <text x="153" y="413" text-anchor="middle" fill="#86efac" font-family="sans-serif" font-size="11">Originale intatto</text>
+
+  <rect x="278" y="366" width="170" height="62" rx="8" fill="#141416" stroke="#3b82f6" stroke-opacity="0.5"/>
+  <text x="363" y="393" text-anchor="middle" fill="#e5e7eb" font-family="monospace" font-size="12" font-weight="700">DSCF1001.JPG</text>
+  <text x="363" y="413" text-anchor="middle" fill="#93c5fd" font-family="sans-serif" font-size="11">Coppia sincronizzata</text>
+
+  <rect x="488" y="366" width="244" height="62" rx="8" fill="#141416" stroke="#FFC107" stroke-opacity="0.65"/>
+  <text x="610" y="391" text-anchor="middle" fill="#FFC107" font-family="monospace" font-size="12" font-weight="700">DSCF1001.xmp</text>
+  <text x="610" y="413" text-anchor="middle" fill="#d1d5db" font-family="sans-serif" font-size="11">Rating=5 · PickLabel=3</text>
+
+  <!-- Callouts -->
+  <g font-family="sans-serif" font-weight="700" font-size="13">
+    <circle cx="72" cy="48" r="13" fill="#FFC107" stroke="#121212" stroke-width="2"/>
+    <text x="72" y="53" text-anchor="middle" fill="#121212">1</text>
+
+    <circle cx="226" cy="272" r="13" fill="#FFC107" stroke="#121212" stroke-width="2"/>
+    <text x="226" y="277" text-anchor="middle" fill="#121212">2</text>
+
+    <circle cx="610" cy="354" r="13" fill="#FFC107" stroke="#121212" stroke-width="2"/>
+    <text x="610" y="359" text-anchor="middle" fill="#121212">3</text>
+  </g>
+</svg>

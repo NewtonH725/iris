@@ -22,9 +22,10 @@ pub fn run_gui(initial_paths: Vec<PathBuf>) -> ExitCode {
         .flags(gio::ApplicationFlags::HANDLES_OPEN)
         .build();
 
-    app.connect_startup(|_| {
+    app.connect_startup(|app| {
         adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
         gtk::Window::set_default_icon_name(APP_ID);
+        app.set_accels_for_action("win.show-guide", &["F1"]);
         ensure_dev_icon_theme();
         load_css();
     });

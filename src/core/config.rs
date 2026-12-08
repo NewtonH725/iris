@@ -18,6 +18,7 @@ pub struct AppConfig {
     pub grid_thumb_size: u32,
     pub check_updates_on_startup: bool,
     pub selected_target_dir: Option<PathBuf>,
+    pub auto_hide_headerbar_fullscreen: bool,
 }
 
 impl Default for AppConfig {
@@ -31,6 +32,7 @@ impl Default for AppConfig {
             grid_thumb_size: 210,
             check_updates_on_startup: true,
             selected_target_dir: None,
+            auto_hide_headerbar_fullscreen: false,
         }
     }
 }
@@ -135,12 +137,13 @@ mod tests {
             grid_thumb_size: 260,
             check_updates_on_startup: false,
             selected_target_dir: Some(PathBuf::from("/tmp/iris_custom_selected")),
+            auto_hide_headerbar_fullscreen: true,
         };
         custom.save_to_path(&cfg_path).expect("save config");
         let loaded = AppConfig::load_from_path(&cfg_path);
         assert_eq!(loaded, custom);
 
-        // Legacy JSON missing `selected_target_dir` -> None
+        // Legacy JSON missing `selected_target_dir` and `auto_hide_headerbar_fullscreen` -> defaults
         let legacy_json = r#"{
             "window_width": 1200,
             "window_height": 800,
@@ -153,6 +156,7 @@ mod tests {
         fs::write(&cfg_path, legacy_json).expect("write legacy");
         let legacy_loaded = AppConfig::load_from_path(&cfg_path);
         assert_eq!(legacy_loaded.selected_target_dir, None);
+        assert!(!legacy_loaded.auto_hide_headerbar_fullscreen);
         assert!(legacy_loaded.exif_panel_open);
 
         // Corrupt JSON -> defaults
