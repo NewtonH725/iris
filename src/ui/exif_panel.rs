@@ -33,7 +33,7 @@ impl Default for ExifPanel {
 impl ExifPanel {
     pub fn new() -> Self {
         let content = gtk::Box::new(gtk::Orientation::Vertical, 16);
-        content.set_margin_top(16);
+        content.set_margin_top(58);
         content.set_margin_bottom(20);
         content.set_margin_start(14);
         content.set_margin_end(14);

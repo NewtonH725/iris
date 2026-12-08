@@ -103,7 +103,7 @@ struct WindowState {
     next_btn: Option<gtk::Button>,
     spinner_box: Option<gtk::Box>,
     spinner: Option<gtk::Spinner>,
-    content_overlay: Option<gtk::Overlay>,
+    root_toolbar_view: Option<adw::ToolbarView>,
 }
 
 impl Default for WindowState {
@@ -154,7 +154,7 @@ impl Default for WindowState {
             next_btn: None,
             spinner_box: None,
             spinner: None,
-            content_overlay: None,
+            root_toolbar_view: None,
         }
     }
 }
@@ -489,10 +489,11 @@ impl IrisWindow {
         stack.add_named(grid_view.widget(), Some("grid"));
         stack.set_visible_child_name("empty");
 
-        // HeaderBar Overlay
+        // HeaderBar (placed at root above OverlaySplitView so WindowControls are never hidden by sidebar)
         let header_bar = adw::HeaderBar::new();
         header_bar.add_css_class("iris-header-overlay");
-        header_bar.set_valign(gtk::Align::Start);
+        header_bar.set_show_start_title_buttons(true);
+        header_bar.set_show_end_title_buttons(true);
         header_bar.set_show_title(false);
 
         let open_btn = gtk::Button::from_icon_name("document-open-symbolic");
@@ -594,16 +595,11 @@ impl IrisWindow {
         header_bar.pack_end(&grid_toggle_btn);
         header_bar.pack_end(&thumb_scale);
 
-        // Outer overlay
-        let content_overlay = gtk::Overlay::new();
-        content_overlay.set_child(Some(&stack));
-        content_overlay.add_overlay(&header_bar);
-
         let exif_panel = Rc::new(ExifPanel::new());
         let split_view = adw::OverlaySplitView::builder()
             .sidebar_position(gtk::PackType::End)
             .show_sidebar(cfg.exif_panel_open)
-            .content(&content_overlay)
+            .content(&stack)
             .sidebar(exif_panel.widget())
             .build();
         split_view
@@ -612,8 +608,14 @@ impl IrisWindow {
             .sync_create()
             .build();
 
+        let root_toolbar_view = adw::ToolbarView::new();
+        root_toolbar_view.set_top_bar_style(adw::ToolbarStyle::Flat);
+        root_toolbar_view.set_extend_content_to_top_edge(true);
+        root_toolbar_view.add_top_bar(&header_bar);
+        root_toolbar_view.set_content(Some(&split_view));
+
         let toast_overlay = adw::ToastOverlay::new();
-        toast_overlay.set_child(Some(&split_view));
+        toast_overlay.set_child(Some(&root_toolbar_view));
         self.set_content(Some(&toast_overlay));
 
         {
@@ -643,7 +645,7 @@ impl IrisWindow {
             st.next_btn = Some(next_btn);
             st.spinner_box = Some(spinner_box);
             st.spinner = Some(spinner);
-            st.content_overlay = Some(content_overlay);
+            st.root_toolbar_view = Some(root_toolbar_view);
         }
 
         // Sync selection changes across Single View, Filmstrip, and Grid View
@@ -1743,11 +1745,12 @@ impl IrisWindow {
             }
         }
 
-        if let Some(overlay) = &st.content_overlay {
+        if let Some(toolbar) = &st.root_toolbar_view {
+            toolbar.set_reveal_top_bars(visible);
             if visible {
-                overlay.set_cursor(None);
+                toolbar.set_cursor(None);
             } else if let Some(none_cursor) = gdk::Cursor::from_name("none", None) {
-                overlay.set_cursor(Some(&none_cursor));
+                toolbar.set_cursor(Some(&none_cursor));
             }
         }
     }
@@ -1792,8 +1795,8 @@ impl IrisWindow {
                 }
             }
         });
-        if let Some(overlay) = self.imp().state.borrow().content_overlay.as_ref() {
-            overlay.add_controller(motion);
+        if let Some(toolbar) = self.imp().state.borrow().root_toolbar_view.as_ref() {
+            toolbar.add_controller(motion);
         }
     }
 
