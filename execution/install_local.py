@@ -101,7 +101,7 @@ def main() -> int:
     apps_dir = data_home / "applications"
     scalable_dir = data_home / "icons" / "hicolor" / "scalable" / "apps"
     symbolic_dir = data_home / "icons" / "hicolor" / "symbolic" / "apps"
-    actions_dir = data_home / "icons" / "hicolor" / "symbolic" / "actions"
+    actions_dir = data_home / "icons" / "hicolor" / "scalable" / "actions"
 
     dst_bin = local_bin_dir / "iris"
     atomic_copy(src_bin, dst_bin, mode=0o755)

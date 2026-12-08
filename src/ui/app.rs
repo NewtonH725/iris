@@ -105,7 +105,7 @@ fn ensure_dev_icon_theme() {
 
     let scalable_dir = base.join("hicolor/scalable/apps");
     let symbolic_dir = base.join("hicolor/symbolic/apps");
-    let actions_dir = base.join("hicolor/symbolic/actions");
+    let actions_dir = base.join("hicolor/scalable/actions");
     if std::fs::create_dir_all(&scalable_dir).is_ok()
         && std::fs::create_dir_all(&symbolic_dir).is_ok()
         && std::fs::create_dir_all(&actions_dir).is_ok()
