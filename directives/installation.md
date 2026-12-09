@@ -15,7 +15,7 @@ Opzioni disponibili:
 Percorsi installati:
 - Binario: `~/.local/bin/iris`
 - Icone: `~/.local/share/icons/hicolor/scalable/apps/io.github.newtonh725.Iris.svg` e `~/.local/share/icons/hicolor/symbolic/apps/io.github.newtonh725.Iris-symbolic.svg`
-- Desktop entry: `~/.local/share/applications/io.github.newtonh725.Iris.desktop`
+- Desktop entry: `~/.local/share/applications/io.github.newtonh725.Iris.desktop` (include `X-Iris-Version=<versione>` estratta da `Cargo.toml` e aggiornata anche dall'auto-updater Linux)
 
 ## Disinstallazione (`execution/uninstall_local.py`)
 ```bash

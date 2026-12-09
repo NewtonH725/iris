@@ -4,8 +4,12 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 #[cfg(not(target_os = "windows"))]
 use std::os::unix::process::CommandExt;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt as WinCommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(target_os = "windows")]
+use std::process::Stdio;
 use std::time::Duration;
 
 #[cfg(not(target_os = "windows"))]
@@ -229,15 +233,28 @@ where
     progress_cb(0.85, "Verifica integrità SHA256...");
     verify_file_sha256_or_delete(&installer_path, &expected_sha)?;
 
-    progress_cb(0.95, "Avvio installer silenzioso...");
+    progress_cb(0.95, "Avvio installer di aggiornamento...");
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let log_path = std::env::temp_dir().join("iris-update.log");
+    let log_arg = format!("/LOG={}", log_path.display());
+
     Command::new(&installer_path)
         .args([
-            "/VERYSILENT",
-            "/SUPPRESSMSGBOXES",
+            "/SILENT",
+            "/NOCANCEL",
+            "/SP-",
             "/CLOSEAPPLICATIONS",
+            "/FORCECLOSEAPPLICATIONS",
             "/NORESTART",
             "/AUTOUPDATE=1",
+            &log_arg,
         ])
+        .current_dir(&update_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .map_err(|e| IrisError::Updater(format!("Impossibile avviare l'installer: {e}")))?;
 
@@ -283,6 +300,7 @@ where
     progress_cb(0.96, "Sostituzione atomica eseguibile...");
     fs::rename(&extracted.binary, target_exe)?;
     install_extracted_icons_if_local(&extracted);
+    update_local_desktop_version(&info.version);
     progress_cb(1.0, "Aggiornamento installato.");
     Ok(())
 }
@@ -319,6 +337,52 @@ fn install_extracted_icons_if_local(extracted: &ExtractedReleaseAssets) {
             );
         }
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn update_local_desktop_version(version: &str) {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    let data_base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local").join("share"));
+
+    let desktop_path = data_base.join("applications/io.github.newtonh725.Iris.desktop");
+    if !desktop_path.is_file() {
+        return;
+    }
+    let Ok(existing) = fs::read_to_string(&desktop_path) else {
+        return;
+    };
+    let updated = upsert_desktop_version(&existing, version);
+    let tmp_path = data_base.join("applications/.io.github.newtonh725.Iris.desktop.iris-tmp");
+    if fs::write(&tmp_path, updated).is_ok() {
+        let _ = fs::rename(&tmp_path, &desktop_path);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn upsert_desktop_version(contents: &str, version: &str) -> String {
+    let mut found = false;
+    let mut lines: Vec<String> = contents
+        .lines()
+        .map(|line| {
+            if line.starts_with("X-Iris-Version=") {
+                found = true;
+                format!("X-Iris-Version={version}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    if !found {
+        lines.push(format!("X-Iris-Version={version}"));
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
 }
 
 fn download_to_file_with_progress<F>(url: &str, dest: &Path, mut on_progress: F) -> IrisResult<()>
@@ -656,5 +720,21 @@ mod tests {
         assert!(extracted.icon_scalable.is_some());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn test_upsert_desktop_version() {
+        let with_key = "[Desktop Entry]\nName=Iris\nX-Iris-Version=1.4.0\nExec=iris %F\n";
+        assert_eq!(
+            upsert_desktop_version(with_key, "1.5.1"),
+            "[Desktop Entry]\nName=Iris\nX-Iris-Version=1.5.1\nExec=iris %F\n"
+        );
+
+        let without_key = "[Desktop Entry]\nName=Iris\nExec=iris %F\n";
+        assert_eq!(
+            upsert_desktop_version(without_key, "1.5.1"),
+            "[Desktop Entry]\nName=Iris\nExec=iris %F\nX-Iris-Version=1.5.1\n"
+        );
     }
 }

@@ -35,8 +35,8 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 ShowLanguageDialog=auto
-CloseApplications=yes
-CloseApplicationsFilter=iris.exe
+CloseApplications=force
+CloseApplicationsFilter=*.exe,*.dll
 RestartApplications=no
 ChangesAssociations=yes
 
@@ -98,8 +98,8 @@ Root: HKCU; Subkey: "Software\Classes\.srw"; ValueType: string; ValueName: ""; V
 Root: HKCU; Subkey: "Software\Classes\.srw\OpenWithProgids"; ValueType: string; ValueName: "Iris.RawPhoto"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associate_raw
 
 [Run]
-Filename: "{app}\iris.exe"; Description: "Avvia Iris"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\iris.exe"; Flags: nowait; Check: IsAutoUpdate
+Filename: "{app}\iris.exe"; Description: "Avvia Iris"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\iris.exe"; WorkingDir: "{app}"; Flags: nowait; Check: IsAutoUpdate
 
 [Code]
 function IsAutoUpdate(): Boolean;

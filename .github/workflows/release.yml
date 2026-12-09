@@ -36,8 +36,11 @@ jobs:
       - name: Package Linux tar.gz and SHA256
         run: |
           mkdir -p .tmp
+          VERSION=$(sed -n 's/^version\s*=\s*"\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+          printf 'v%s\n' "$VERSION" > .tmp/VERSION
           tar -czf .tmp/iris-linux-x86_64.tar.gz \
             -C target/release iris \
+            -C "${GITHUB_WORKSPACE}/.tmp" VERSION \
             -C "${GITHUB_WORKSPACE}/packaging" io.github.newtonh725.Iris.svg io.github.newtonh725.Iris-symbolic.svg
           (cd .tmp && sha256sum iris-linux-x86_64.tar.gz > iris-linux-x86_64.tar.gz.sha256)
           cat .tmp/iris-linux-x86_64.tar.gz.sha256

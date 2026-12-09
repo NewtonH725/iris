@@ -3,7 +3,7 @@
 ## Convenzioni GitHub Releases
 - **Repository**: `NewtonH725/iris`
 - **Asset Linux**:
-  - `iris-linux-x86_64.tar.gz` (contiene `iris` alla radice dell'archivio, più `io.github.newtonh725.Iris.svg` e `io.github.newtonh725.Iris-symbolic.svg`)
+  - `iris-linux-x86_64.tar.gz` (contiene `iris` alla radice dell'archivio, `VERSION`, più `io.github.newtonh725.Iris.svg` e `io.github.newtonh725.Iris-symbolic.svg`)
   - `iris-linux-x86_64.tar.gz.sha256` (formato standard `<hex>  iris-linux-x86_64.tar.gz`)
 - **Asset Windows 11 (nessuna versione portable `.zip`)**:
   - `Iris-Setup-x86_64.exe` (installer nativo Inno Setup 6 con runtime GTK4/Libadwaita/LibRaw UCRT64 completo)
@@ -30,5 +30,5 @@
 1. All'avvio della GUI (`src/ui/app.rs`), `cleanup_old_update_files()` rimuove eventuali installer residui in `%TEMP%\iris-update\` (Windows).
 2. Se `config.check_updates_on_startup == true` (default `true` su Linux e Windows), `check_for_updates()` interroga in background `https://api.github.com/repos/NewtonH725/iris/releases/latest` con `User-Agent: iris/<version>` e timeout di 5 secondi, confrontando i tag SemVer e selezionando l'asset OS-specifico.
 3. `download_and_install_update_with_progress()` gira su thread worker senza bloccare il Main Thread GTK:
-   - **Linux**: scarica `.tar.gz` + `.sha256` in `<exe_dir>/.iris-update-staging`, verifica SHA256, estrae `iris` (`0755`), sostituisce atomicamente con `std::fs::rename` e riavvia via `CommandExt::exec`.
-   - **Windows**: scarica `Iris-Setup-x86_64.exe` + `.sha256` in `%TEMP%\iris-update\`, verifica obbligatoriamente lo SHA256 (cancellando il file scaricato in caso di mismatch), avvia `Iris-Setup-x86_64.exe` con `/VERYSILENT /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS /NORESTART /AUTOUPDATE=1` e chiude l'istanza corrente (`app.quit()` / `std::process::exit(0)`) così l'installer aggiorna i file e rilancia automaticamente la nuova versione di `iris.exe`.
+   - **Linux**: scarica `.tar.gz` + `.sha256` in `<exe_dir>/.iris-update-staging`, verifica SHA256, estrae `iris` (`0755`), sostituisce atomicamente con `std::fs::rename`, aggiorna `X-Iris-Version` nel `.desktop` locale se presente e riavvia via `CommandExt::exec`.
+   - **Windows**: scarica `Iris-Setup-x86_64.exe` + `.sha256` in `%TEMP%\iris-update\`, verifica obbligatoriamente lo SHA256 (cancellando il file scaricato in caso di mismatch), avvia `Iris-Setup-x86_64.exe` con processo distaccato (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`) e parametri `/SILENT /NOCANCEL /SP- /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /NORESTART /AUTOUPDATE=1 /LOG=%TEMP%\iris-update.log` (mostrando la barra di avanzamento Inno Setup ed evitando interruzioni silenziose su DLL bloccate tramite `CloseApplications=force` su `*.exe,*.dll`), quindi chiude l'istanza corrente (`app.quit()` / `std::process::exit(0)`) così l'installer aggiorna i file e rilancia automaticamente la nuova versione di `iris.exe`.

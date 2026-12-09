@@ -12,6 +12,7 @@ Installs without sudo into ~/.local/:
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -46,9 +47,17 @@ def run_optional(cmd: list[str]) -> None:
     subprocess.run(cmd, check=False)
 
 
-def render_desktop_file(template_path: Path, bin_path: Path) -> str:
+def read_cargo_version(cargo_toml: Path) -> str:
+    content = cargo_toml.read_text(encoding="utf-8")
+    match = re.search(r'^version\s*=\s*"([^"]+)"', content, re.MULTILINE)
+    if not match:
+        raise RuntimeError("Could not find package version in Cargo.toml")
+    return match.group(1)
+
+
+def render_desktop_file(template_path: Path, bin_path: Path, version: str) -> str:
     content = template_path.read_text(encoding="utf-8")
-    return content.replace("@BIN_PATH@", str(bin_path))
+    return content.replace("@BIN_PATH@", str(bin_path)).replace("@APP_VERSION@", version)
 
 
 def atomic_copy(src: Path, dst: Path, mode: int | None = None) -> None:
@@ -83,10 +92,11 @@ def main() -> int:
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
+    version = read_cargo_version(repo_root / "Cargo.toml")
     env = build_env()
 
     if not args.skip_build:
-        print("==> Building release binary...", flush=True)
+        print(f"==> Building release binary (v{version})...", flush=True)
         res = subprocess.run(["cargo", "build", "--release"], cwd=repo_root, env=env)
         if res.returncode != 0:
             return res.returncode
@@ -105,7 +115,7 @@ def main() -> int:
 
     dst_bin = local_bin_dir / "iris"
     atomic_copy(src_bin, dst_bin, mode=0o755)
-    print(f"[OK] Installed binary: {dst_bin}")
+    print(f"[OK] Installed binary: {dst_bin} (v{version})")
 
     packaging_dir = repo_root / "packaging"
     atomic_copy(
@@ -130,6 +140,7 @@ def main() -> int:
     desktop_content = render_desktop_file(
         packaging_dir / f"{APP_ID}.desktop.in",
         dst_bin,
+        version,
     )
     apps_dir.mkdir(parents=True, exist_ok=True)
     desktop_dst = apps_dir / f"{APP_ID}.desktop"
@@ -137,7 +148,7 @@ def main() -> int:
     desktop_tmp.write_text(desktop_content, encoding="utf-8")
     os.chmod(desktop_tmp, 0o644)
     os.replace(desktop_tmp, desktop_dst)
-    print(f"[OK] Installed desktop entry: {desktop_dst}")
+    print(f"[OK] Installed desktop entry: {desktop_dst} (X-Iris-Version={version})")
 
     if shutil.which("desktop-file-validate"):
         val = subprocess.run(["desktop-file-validate", str(desktop_dst)])

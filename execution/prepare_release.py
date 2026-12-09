@@ -107,11 +107,14 @@ def main() -> int:
         return 1
 
     archive_path = tmp_dir / ASSET_NAME
+    version_file = tmp_dir / "VERSION"
+    version_file.write_text(f"v{version}\n", encoding="utf-8")
     packaging_dir = repo_root / "packaging"
     scalable_icon = packaging_dir / "io.github.newtonh725.Iris.svg"
     symbolic_icon = packaging_dir / "io.github.newtonh725.Iris-symbolic.svg"
     with tarfile.open(archive_path, "w:gz") as tar:
         tar.add(binary_path, arcname="iris")
+        tar.add(version_file, arcname="VERSION")
         if scalable_icon.is_file():
             tar.add(scalable_icon, arcname="io.github.newtonh725.Iris.svg")
         if symbolic_icon.is_file():

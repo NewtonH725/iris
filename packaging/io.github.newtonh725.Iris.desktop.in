@@ -2,6 +2,7 @@
 Name=Iris
 GenericName=RAW Photo Viewer
 Comment=Visualizzatore RAW istantaneo e strumento di culling per GNOME
+X-Iris-Version=@APP_VERSION@
 Exec=@BIN_PATH@ %F
 Icon=io.github.newtonh725.Iris
 Terminal=false
