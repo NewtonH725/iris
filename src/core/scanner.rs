@@ -5,8 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::UNIX_EPOCH;
 
-use crate::core::types::{AssetKind, IrisError, IrisResult, PhotoAsset};
+use rayon::prelude::*;
+
+use crate::core::types::{AssetKind, CullingMetadata, IrisError, IrisResult, PhotoAsset};
 use crate::core::xmp::read_xmp;
+
+pub const DEFAULT_DEFER_XMP_THRESHOLD: usize = 8;
 
 static NEXT_ASSET_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -30,6 +34,7 @@ pub struct ScanResult {
     pub directory: PathBuf,
     pub assets: Vec<PhotoAsset>,
     pub selected_index: Option<usize>,
+    pub needs_background_xmp_hydration: bool,
 }
 
 /// Returns true if the extension (case-insensitive) is a supported RAW format.
@@ -46,6 +51,16 @@ pub fn is_standard_extension(ext: &str) -> bool {
 
 /// Scans a directory or a single file (scanning its parent directory and returning its index).
 pub fn scan_path(target: &Path, sort_order: SortOrder) -> IrisResult<ScanResult> {
+    scan_path_with_options(target, sort_order, None)
+}
+
+/// Scans a directory or a single file, optionally deferring XMP parsing when the directory
+/// contains more than `defer_xmp_threshold` `.xmp` sidecars so opening large sessions is instant.
+pub fn scan_path_with_options(
+    target: &Path,
+    sort_order: SortOrder,
+    defer_xmp_threshold: Option<usize>,
+) -> IrisResult<ScanResult> {
     if !target.exists() {
         return Err(IrisError::InvalidPath(target.display().to_string()));
     }
@@ -164,6 +179,10 @@ pub fn scan_path(target: &Path, sort_order: SortOrder) -> IrisResult<ScanResult>
         }
     }
 
+    let defer_xmp = defer_xmp_threshold
+        .map(|thresh| xmp_sidecars.len() > thresh)
+        .unwrap_or(false);
+
     // Attach XMP sidecars
     for (key, xmp_path) in xmp_sidecars {
         if let Some(group) = groups.get_mut(&key) {
@@ -171,6 +190,7 @@ pub fn scan_path(target: &Path, sort_order: SortOrder) -> IrisResult<ScanResult>
         }
     }
 
+    let mut has_any_attached_xmp = false;
     let mut assets: Vec<PhotoAsset> = groups
         .into_values()
         .filter_map(|g| {
@@ -180,11 +200,17 @@ pub fn scan_path(target: &Path, sort_order: SortOrder) -> IrisResult<ScanResult>
                 (None, Some(_)) => AssetKind::JpgOnly,
                 (None, None) => return None,
             };
-            let culling = g
-                .xmp_path
-                .as_deref()
-                .and_then(|p| read_xmp(p).ok())
-                .unwrap_or_default();
+            if g.xmp_path.is_some() {
+                has_any_attached_xmp = true;
+            }
+            let culling = if defer_xmp {
+                CullingMetadata::default()
+            } else {
+                g.xmp_path
+                    .as_deref()
+                    .and_then(|p| read_xmp(p).ok())
+                    .unwrap_or_default()
+            };
 
             Some(PhotoAsset {
                 id: 0,
@@ -235,7 +261,33 @@ pub fn scan_path(target: &Path, sort_order: SortOrder) -> IrisResult<ScanResult>
         directory: dir,
         assets,
         selected_index,
+        needs_background_xmp_hydration: defer_xmp && has_any_attached_xmp,
     })
+}
+
+/// Reads `.xmp` sidecars in parallel using a bounded 4-thread pool for background hydration.
+pub fn read_xmp_batch(assets: &[PhotoAsset]) -> Vec<(usize, CullingMetadata)> {
+    let with_xmp: Vec<(usize, &Path)> = assets
+        .iter()
+        .filter_map(|a| a.xmp_path.as_deref().map(|p| (a.id, p)))
+        .collect();
+    if with_xmp.is_empty() {
+        return Vec::new();
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build();
+    match pool {
+        Ok(p) => p.install(|| {
+            with_xmp
+                .par_iter()
+                .map(|&(id, path)| (id, read_xmp(path).unwrap_or_default()))
+                .collect()
+        }),
+        Err(_) => with_xmp
+            .iter()
+            .map(|&(id, path)| (id, read_xmp(path).unwrap_or_default()))
+            .collect(),
+    }
 }
 
 /// Natural case-insensitive comparison (`IMG_2` before `IMG_10`).
@@ -370,6 +422,70 @@ mod tests {
         );
         assert_eq!(res.assets[0].culling.rating, 4);
         assert_eq!(res.assets[0].culling.pick, PickFlag::Picked);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_deferred_xmp_hydration_and_batch_read() {
+        use crate::core::types::PickFlag;
+
+        let dir = make_temp_dir("deferred_xmp");
+        for i in 1..=10 {
+            let stem = format!("DSCF{:04}", i);
+            fs::write(dir.join(format!("{stem}.RAF")), b"raw").expect("write raw");
+            let rating = (i % 5) + 1;
+            let pick_val = if i % 2 == 0 { 3 } else { 1 };
+            fs::write(
+                dir.join(format!("{stem}.xmp")),
+                format!(
+                    r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+    xmlns:digiKam="http://www.digikam.org/ns/1.0/"
+    xmp:Rating="{rating}"
+    digiKam:PickLabel="{pick_val}"/>
+ </rdf:RDF>
+</x:xmpmeta>"#
+                ),
+            )
+            .expect("write xmp");
+        }
+
+        // With threshold = 8 and 10 XMPs, initial scan must defer XMP parsing
+        let fast_scan = scan_path_with_options(
+            &dir,
+            SortOrder::NaturalName,
+            Some(DEFAULT_DEFER_XMP_THRESHOLD),
+        )
+        .expect("fast scan");
+        assert!(fast_scan.needs_background_xmp_hydration);
+        assert_eq!(fast_scan.assets.len(), 10);
+        assert!(fast_scan
+            .assets
+            .iter()
+            .all(|a| a.culling == CullingMetadata::default()));
+
+        // Background batch reader loads exact metadata for all 10 assets
+        let hydrated = read_xmp_batch(&fast_scan.assets);
+        assert_eq!(hydrated.len(), 10);
+        for (idx, asset) in fast_scan.assets.iter().enumerate() {
+            let (_, meta) = hydrated
+                .iter()
+                .find(|(id, _)| *id == asset.id)
+                .expect("hydrated entry");
+            let i = idx + 1;
+            assert_eq!(meta.rating, ((i % 5) + 1) as u8);
+            assert_eq!(
+                meta.pick,
+                if i % 2 == 0 {
+                    PickFlag::Picked
+                } else {
+                    PickFlag::Rejected
+                }
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

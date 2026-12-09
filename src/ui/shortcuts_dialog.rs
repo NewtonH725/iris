@@ -34,17 +34,24 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
     );
     page.add(&view_group);
 
-    // 3. Culling & Selezionate
+    // 3. Culling & Target / Selezionate
     let cull_group = adw::PreferencesGroup::builder()
-        .title("Culling &amp; Selezionate")
+        .title("Culling &amp; Target / Selezionate")
         .build();
-    add_shortcut_row(&cull_group, "Segna come Picked", "p");
+    add_shortcut_row(&cull_group, "Segna come Picked (+ copia Target)", "p");
     add_shortcut_row(&cull_group, "Segna come Scartata", "x");
     add_shortcut_row(&cull_group, "Rimuovi flag", "u");
     add_shortcut_row(&cull_group, "Assegna stelle (1–5) o azzera (0)", "1");
     add_shortcut_row(&cull_group, "Sposta coppia RAW+JPG nel Cestino", "Delete");
+    add_shortcut_row(
+        &cull_group,
+        "Rimuovi copia da Target (con conferma)",
+        "<Shift>Delete",
+    );
     add_shortcut_row(&cull_group, "Copia coppia in Selezionate/", "<Shift>c");
     add_shortcut_row(&cull_group, "Sposta coppia in Selezionate/", "<Shift>m");
+    add_shortcut_row(&cull_group, "Modalità Quick Cull", "q");
+    add_shortcut_row(&cull_group, "Auto-Advance dopo Pick", "<Shift>a");
     add_shortcut_row(&cull_group, "Annulla ultima azione", "<Control>z");
     add_shortcut_row(&cull_group, "Guida interattiva", "F1");
     add_shortcut_row(&cull_group, "Scorciatoie da tastiera", "question");

@@ -9,13 +9,11 @@ use gtk4::prelude::*;
 use gtk4::{gdk, glib};
 
 use crate::core::cache::ImageCache;
-use crate::core::decoder::decode_thumbnail;
+use crate::core::decoder::{decode_thumbnail_cancellable, SHARED_THUMB_DECODE_EDGE};
 use crate::core::types::{AssetKind, DecodedImage};
 use crate::ui::exif_panel::apply_kind_badge;
-use crate::ui::grid_view::{apply_culling_visuals, texture_from_decoded};
+use crate::ui::grid_view::{apply_culling_visuals, texture_from_decoded, CardStatusWidgets};
 use crate::ui::photo_object::PhotoObject;
-
-const FILMSTRIP_THUMB_EDGE: u32 = 220;
 
 type HandlerMap =
     Rc<RefCell<HashMap<usize, (PhotoObject, Vec<glib::SignalHandlerId>, Arc<AtomicBool>)>>>;
@@ -49,7 +47,7 @@ impl IrisFilmstrip {
                 if let Some(decoded) = msg.decoded {
                     cache_rx.insert_thumbnail(
                         msg.asset_id,
-                        FILMSTRIP_THUMB_EDGE,
+                        SHARED_THUMB_DECODE_EDGE,
                         Arc::clone(&decoded),
                     );
                     if let Some(po) = active_rx.borrow().get(&msg.asset_id) {
@@ -80,13 +78,28 @@ impl IrisFilmstrip {
             picture.set_vexpand(true);
             overlay.set_child(Some(&picture));
 
-            let pick_dot = gtk::Label::new(None);
-            pick_dot.add_css_class("iris-pick-dot");
-            pick_dot.set_halign(gtk::Align::Start);
-            pick_dot.set_valign(gtk::Align::Start);
-            pick_dot.set_margin_top(4);
-            pick_dot.set_margin_start(4);
-            overlay.add_overlay(&pick_dot);
+            let status_pill = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+            status_pill.add_css_class("iris-card-status-pill");
+            status_pill.set_halign(gtk::Align::Start);
+            status_pill.set_valign(gtk::Align::Start);
+            status_pill.set_margin_top(4);
+            status_pill.set_margin_start(4);
+            status_pill.set_visible(false);
+
+            let pick_sym = gtk::Label::new(None);
+            pick_sym.set_visible(false);
+
+            let target_sym = gtk::Label::new(None);
+            target_sym.set_visible(false);
+
+            let target_spin = gtk::Spinner::new();
+            target_spin.set_size_request(10, 10);
+            target_spin.set_visible(false);
+
+            status_pill.append(&pick_sym);
+            status_pill.append(&target_sym);
+            status_pill.append(&target_spin);
+            overlay.add_overlay(&status_pill);
 
             let kind_badge = gtk::Label::new(None);
             kind_badge.add_css_class("iris-badge");
@@ -133,10 +146,19 @@ impl IrisFilmstrip {
             let Some(picture) = overlay.child().and_downcast::<gtk::Picture>() else {
                 return;
             };
-            let Some(pick_dot) = picture.next_sibling().and_downcast::<gtk::Label>() else {
+            let Some(status_pill) = picture.next_sibling().and_downcast::<gtk::Box>() else {
                 return;
             };
-            let Some(kind_badge) = pick_dot.next_sibling().and_downcast::<gtk::Label>() else {
+            let Some(pick_sym) = status_pill.first_child().and_downcast::<gtk::Label>() else {
+                return;
+            };
+            let Some(target_sym) = pick_sym.next_sibling().and_downcast::<gtk::Label>() else {
+                return;
+            };
+            let Some(target_spin) = target_sym.next_sibling().and_downcast::<gtk::Spinner>() else {
+                return;
+            };
+            let Some(kind_badge) = status_pill.next_sibling().and_downcast::<gtk::Label>() else {
                 return;
             };
             let Some(stars_lbl) = kind_badge.next_sibling().and_downcast::<gtk::Label>() else {
@@ -148,12 +170,25 @@ impl IrisFilmstrip {
             } else {
                 apply_kind_badge(&kind_badge, AssetKind::RawOnly);
             }
-            apply_culling_visuals(&card, &picture, &pick_dot, &stars_lbl, &po);
+            apply_culling_visuals(
+                CardStatusWidgets {
+                    card: &card,
+                    picture: &picture,
+                    status_pill: &status_pill,
+                    pick_sym: &pick_sym,
+                    target_sym: &target_sym,
+                    target_spin: &target_spin,
+                    stars_lbl: &stars_lbl,
+                },
+                &po,
+            );
 
             let cancel = Arc::new(AtomicBool::new(false));
             if let Some(tex) = po.thumbnail() {
                 picture.set_paintable(Some(&tex));
-            } else if let Some(cached) = cache_bind.peek_thumbnail(asset_id, FILMSTRIP_THUMB_EDGE) {
+            } else if let Some(cached) =
+                cache_bind.peek_or_scale_thumbnail(asset_id, SHARED_THUMB_DECODE_EDGE)
+            {
                 let tex = texture_from_decoded(&cached);
                 po.set_thumbnail(&tex);
                 picture.set_paintable(Some(&tex));
@@ -171,9 +206,13 @@ impl IrisFilmstrip {
                                 });
                                 return;
                             }
-                            let decoded = decode_thumbnail(&asset, FILMSTRIP_THUMB_EDGE)
-                                .ok()
-                                .map(Arc::new);
+                            let decoded = decode_thumbnail_cancellable(
+                                &asset,
+                                SHARED_THUMB_DECODE_EDGE,
+                                &|| cancel_bg.load(Ordering::Relaxed),
+                            )
+                            .ok()
+                            .map(Arc::new);
                             let _ = tx.send_blocking(FilmstripThumbMsg { asset_id, decoded });
                         });
                     } else {
@@ -182,24 +221,36 @@ impl IrisFilmstrip {
                 }
             }
 
-            let card_c = card.clone();
-            let pic_c = picture.clone();
-            let dot_c = pick_dot.clone();
-            let stars_c = stars_lbl.clone();
-            let h1 = po.connect_notify_local(Some("rating"), move |p, _| {
-                apply_culling_visuals(&card_c, &pic_c, &dot_c, &stars_c, p);
-            });
+            let make_visual_cb = || {
+                let c = card.clone();
+                let pic = picture.clone();
+                let pill = status_pill.clone();
+                let ps = pick_sym.clone();
+                let ts = target_sym.clone();
+                let tsp = target_spin.clone();
+                let sl = stars_lbl.clone();
+                move |p: &PhotoObject, _: &glib::ParamSpec| {
+                    apply_culling_visuals(
+                        CardStatusWidgets {
+                            card: &c,
+                            picture: &pic,
+                            status_pill: &pill,
+                            pick_sym: &ps,
+                            target_sym: &ts,
+                            target_spin: &tsp,
+                            stars_lbl: &sl,
+                        },
+                        p,
+                    );
+                }
+            };
 
-            let card_c2 = card.clone();
-            let pic_c2 = picture.clone();
-            let dot_c2 = pick_dot.clone();
-            let stars_c2 = stars_lbl.clone();
-            let h2 = po.connect_notify_local(Some("pick-flag"), move |p, _| {
-                apply_culling_visuals(&card_c2, &pic_c2, &dot_c2, &stars_c2, p);
-            });
+            let h1 = po.connect_notify_local(Some("rating"), make_visual_cb());
+            let h2 = po.connect_notify_local(Some("pick-flag"), make_visual_cb());
+            let h3 = po.connect_notify_local(Some("target-sync-state"), make_visual_cb());
 
             let pic_c3 = picture.clone();
-            let h3 = po.connect_notify_local(Some("thumbnail"), move |p, _| {
+            let h4 = po.connect_notify_local(Some("thumbnail"), move |p, _| {
                 if let Some(tex) = p.thumbnail() {
                     pic_c3.set_paintable(Some(&tex));
                 }
@@ -208,7 +259,7 @@ impl IrisFilmstrip {
             let key = list_item.as_ptr() as usize;
             handlers_bind
                 .borrow_mut()
-                .insert(key, (po, vec![h1, h2, h3], cancel));
+                .insert(key, (po, vec![h1, h2, h3, h4], cancel));
         });
 
         let active_unbind = Rc::clone(&active_objects);

@@ -37,6 +37,9 @@ pub enum IrisError {
 
     #[error("Culling/Trash operation error: {0}")]
     Culling(String),
+
+    #[error("Operation cancelled")]
+    Cancelled,
 }
 
 pub type IrisResult<T> = Result<T, IrisError>;
@@ -72,6 +75,63 @@ pub struct CullingMetadata {
     pub rating: u8,
     /// Pick / Reject flag.
     pub pick: PickFlag,
+}
+
+/// Target backup synchronization state for an asset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum TargetSyncState {
+    #[default]
+    NotCopied = 0,
+    Queued = 1,
+    Copying = 2,
+    Copied = 3,
+    Error = 4,
+}
+
+impl TargetSyncState {
+    pub fn from_u8(val: u8) -> Self {
+        match val {
+            1 => Self::Queued,
+            2 => Self::Copying,
+            3 => Self::Copied,
+            4 => Self::Error,
+            _ => Self::NotCopied,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Verified file reference stored in the Target folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetFileRef {
+    pub name: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+}
+
+/// Per-asset synchronization status against the configured Target folder.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TargetAssetStatus {
+    pub state: TargetSyncState,
+    pub target_refs: Vec<TargetFileRef>,
+    pub error_message: Option<String>,
+}
+
+impl TargetAssetStatus {
+    pub fn is_backed_up(&self) -> bool {
+        self.state == TargetSyncState::Copied
+    }
+
+    pub fn is_pending(&self) -> bool {
+        matches!(
+            self.state,
+            TargetSyncState::Queued | TargetSyncState::Copying
+        )
+    }
 }
 
 /// Classification of a grouped photographic asset.
@@ -248,6 +308,7 @@ pub struct DecodedImage {
     pub exif: ExifInfo,
     pub histogram: RgbHistogram,
     pub source_label: String,
+    pub is_extended_metadata_ready: bool,
 }
 
 impl DecodedImage {

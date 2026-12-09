@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::types::{IrisError, IrisResult};
 
+/// Sentinel stored in `selected_target_dir` when the user explicitly selects `<source_dir>/Selezionate`.
+pub const LOCAL_SELEZIONATE_SENTINEL: &str = "__LOCAL_SELEZIONATE__";
+
 /// Persistent user preferences stored at `~/.config/iris/config.json` on Linux
 /// and `%APPDATA%\iris\config.json` on Windows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +23,9 @@ pub struct AppConfig {
     pub check_updates_on_startup: bool,
     pub selected_target_dir: Option<PathBuf>,
     pub auto_hide_headerbar_fullscreen: bool,
+    pub copy_include_jpg: bool,
+    pub auto_advance_on_pick: bool,
+    pub quick_cull_mode: bool,
 }
 
 impl Default for AppConfig {
@@ -34,16 +40,44 @@ impl Default for AppConfig {
             check_updates_on_startup: true,
             selected_target_dir: None,
             auto_hide_headerbar_fullscreen: false,
+            copy_include_jpg: true,
+            auto_advance_on_pick: false,
+            quick_cull_mode: false,
         }
     }
 }
 
+/// Returns true if `dir` represents the explicit local `Selezionate/` sentinel.
+pub fn is_local_selected_sentinel(dir: Option<&Path>) -> bool {
+    dir.and_then(|p| p.to_str()) == Some(LOCAL_SELEZIONATE_SENTINEL)
+}
+
 /// Resolves the target directory for "Selezionate" copy/move actions.
-/// Returns `custom_dir` when set and non-empty, otherwise `<source_dir>/Selezionate`.
+/// Returns `custom_dir` when set, non-empty, and not the local sentinel;
+/// otherwise `<source_dir>/Selezionate`.
 pub fn resolve_selected_target_dir(source_dir: &Path, custom_dir: Option<&Path>) -> PathBuf {
     match custom_dir {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        Some(p) if !p.as_os_str().is_empty() && !is_local_selected_sentinel(Some(p)) => {
+            p.to_path_buf()
+        }
         _ => source_dir.join(crate::core::culling::SELECTED_DIR_NAME),
+    }
+}
+
+/// Resolves the configured Target directory strictly for automatic Target backup/sync.
+/// Returns `None` when `selected_target_dir` is unset (`None` or empty).
+pub fn resolve_configured_target_dir(
+    source_dir: Option<&Path>,
+    selected_target_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let target = selected_target_dir?;
+    if target.as_os_str().is_empty() {
+        return None;
+    }
+    if is_local_selected_sentinel(Some(target)) {
+        source_dir.map(|s| s.join(crate::core::culling::SELECTED_DIR_NAME))
+    } else {
+        Some(target.to_path_buf())
     }
 }
 
@@ -156,12 +190,15 @@ mod tests {
             check_updates_on_startup: false,
             selected_target_dir: Some(PathBuf::from("/tmp/iris_custom_selected")),
             auto_hide_headerbar_fullscreen: true,
+            copy_include_jpg: false,
+            auto_advance_on_pick: true,
+            quick_cull_mode: true,
         };
         custom.save_to_path(&cfg_path).expect("save config");
         let loaded = AppConfig::load_from_path(&cfg_path);
         assert_eq!(loaded, custom);
 
-        // Legacy JSON missing `selected_target_dir` and `auto_hide_headerbar_fullscreen` -> defaults
+        // Legacy JSON missing new v1.1+ fields -> sensible defaults
         let legacy_json = r#"{
             "window_width": 1200,
             "window_height": 800,
@@ -175,6 +212,9 @@ mod tests {
         let legacy_loaded = AppConfig::load_from_path(&cfg_path);
         assert_eq!(legacy_loaded.selected_target_dir, None);
         assert!(!legacy_loaded.auto_hide_headerbar_fullscreen);
+        assert!(legacy_loaded.copy_include_jpg);
+        assert!(!legacy_loaded.auto_advance_on_pick);
+        assert!(!legacy_loaded.quick_cull_mode);
         assert!(legacy_loaded.exif_panel_open);
 
         // Corrupt JSON -> defaults
@@ -197,8 +237,26 @@ mod tests {
             src.join(crate::core::culling::SELECTED_DIR_NAME)
         );
         assert_eq!(
+            resolve_selected_target_dir(src, Some(Path::new(LOCAL_SELEZIONATE_SENTINEL))),
+            src.join(crate::core::culling::SELECTED_DIR_NAME)
+        );
+        assert_eq!(
             resolve_selected_target_dir(src, Some(Path::new("/mnt/backup/picks"))),
             PathBuf::from("/mnt/backup/picks")
+        );
+
+        assert_eq!(resolve_configured_target_dir(Some(src), None), None);
+        assert_eq!(
+            resolve_configured_target_dir(Some(src), Some(Path::new(LOCAL_SELEZIONATE_SENTINEL))),
+            Some(src.join(crate::core::culling::SELECTED_DIR_NAME))
+        );
+        assert_eq!(
+            resolve_configured_target_dir(None, Some(Path::new(LOCAL_SELEZIONATE_SENTINEL))),
+            None
+        );
+        assert_eq!(
+            resolve_configured_target_dir(Some(src), Some(Path::new("/mnt/backup/picks"))),
+            Some(PathBuf::from("/mnt/backup/picks"))
         );
     }
 }

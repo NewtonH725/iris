@@ -77,6 +77,41 @@ fn read_xmp_attrs(e: &quick_xml::events::BytesStart<'_>, meta: &mut CullingMetad
     }
 }
 
+/// Generates or updates XMP XML content non-destructively from optional existing XML.
+pub fn update_or_create_xmp_xml(
+    existing_xml: Option<&str>,
+    metadata: CullingMetadata,
+) -> IrisResult<String> {
+    match existing_xml {
+        Some(xml) if !xml.trim().is_empty() => update_existing_xmp_xml(xml, metadata),
+        _ => Ok(generate_minimal_xmp_xml(metadata)),
+    }
+}
+
+/// Writes XML content atomically (`temp` + `sync_all` + `rename`) to `target_path`.
+pub fn write_xml_atomic_to_path(target_path: &Path, updated_xml: &str) -> IrisResult<()> {
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| IrisError::InvalidPath(target_path.display().to_string()))?;
+    if !parent.exists() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sidecar.xmp");
+    let tmp_path = parent.join(format!(".{file_name}.iris-tmp"));
+
+    {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(updated_xml.as_bytes())?;
+        f.sync_all()?;
+    }
+
+    fs::rename(&tmp_path, target_path)?;
+    Ok(())
+}
+
 /// Non-destructively writes `xmp:Rating` and `digiKam:PickLabel` to the asset's `.xmp` sidecar
 /// using an atomic temp-file + `rename` in the same directory.
 /// Preserves all existing tags (`crs:*`, `darktable:*`, etc.) if the `.xmp` already exists.
@@ -93,29 +128,13 @@ pub fn write_xmp_atomic(asset: &PhotoAsset, metadata: CullingMetadata) -> IrisRe
         parent.join(format!("{}.xmp", asset.stem))
     };
 
-    let updated_xml = if target_path.exists() {
-        let existing_xml = fs::read_to_string(&target_path)?;
-        update_existing_xmp_xml(&existing_xml, metadata)?
+    let existing_xml = if target_path.exists() {
+        Some(fs::read_to_string(&target_path)?)
     } else {
-        generate_minimal_xmp_xml(metadata)
+        None
     };
-
-    let parent = target_path
-        .parent()
-        .ok_or_else(|| IrisError::InvalidPath(target_path.display().to_string()))?;
-    let file_name = target_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("sidecar.xmp");
-    let tmp_path = parent.join(format!(".{file_name}.iris-tmp"));
-
-    {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(updated_xml.as_bytes())?;
-        f.sync_all()?;
-    }
-
-    fs::rename(&tmp_path, &target_path)?;
+    let updated_xml = update_or_create_xmp_xml(existing_xml.as_deref(), metadata)?;
+    write_xml_atomic_to_path(&target_path, &updated_xml)?;
     Ok(target_path)
 }
 

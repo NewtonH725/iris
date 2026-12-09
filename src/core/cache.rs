@@ -1,16 +1,20 @@
 use std::collections::BinaryHeap;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use lru::LruCache;
 
-use crate::core::decoder::{decode_full_preview, decode_thumbnail};
+use crate::core::decoder::{
+    decode_full_preview_with_options, decode_thumbnail_cancellable, scale_thumbnail_from_decoded,
+};
 use crate::core::types::{DecodedImage, IrisResult, PhotoAsset};
 
 pub const DEFAULT_FULL_CACHE_BYTES: usize = 768 * 1024 * 1024; // 768 MB
 pub const DEFAULT_THUMB_CACHE_BYTES: usize = 128 * 1024 * 1024; // 128 MB
+const PREFETCH_DEBOUNCE_MS: u64 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CacheTier {
@@ -114,6 +118,7 @@ pub struct ImageCache {
     full_cache: Arc<Mutex<ByteBudgetLru>>,
     thumb_cache: Arc<Mutex<ByteBudgetLru>>,
     request_epoch: Arc<AtomicU64>,
+    extended_metadata_enabled: Arc<AtomicBool>,
     queue: Arc<(Mutex<JobQueueState>, Condvar)>,
     workers: Vec<JoinHandle<()>>,
 }
@@ -124,6 +129,7 @@ impl ImageCache {
         let full_cache = Arc::new(Mutex::new(ByteBudgetLru::new(full_budget_bytes)));
         let thumb_cache = Arc::new(Mutex::new(ByteBudgetLru::new(thumb_budget_bytes)));
         let request_epoch = Arc::new(AtomicU64::new(0));
+        let extended_metadata_enabled = Arc::new(AtomicBool::new(false));
         let queue = Arc::new((
             Mutex::new(JobQueueState {
                 heap: BinaryHeap::new(),
@@ -163,6 +169,12 @@ impl ImageCache {
                     continue;
                 };
 
+                // 30 ms debounce before prefetching so rapid scrubbing skips stale decodes
+                if job.epoch < epoch_ref.load(Ordering::Acquire) {
+                    continue;
+                }
+                thread::sleep(Duration::from_millis(PREFETCH_DEBOUNCE_MS));
+
                 // Cancel obsolete pre-fetch jobs immediately during fast scrolling
                 let current_epoch = epoch_ref.load(Ordering::Acquire);
                 if job.epoch < current_epoch {
@@ -184,9 +196,16 @@ impl ImageCache {
                     continue;
                 }
 
+                let job_epoch = job.epoch;
+                let epoch_check = || epoch_ref.load(Ordering::Acquire) != job_epoch;
                 let decoded = match job.tier {
-                    CacheTier::FullPreview => decode_full_preview(&job.asset),
-                    CacheTier::Thumbnail(edge) => decode_thumbnail(&job.asset, edge),
+                    // Prefetch always skips heavy histogram & raw fallback EXIF
+                    CacheTier::FullPreview => {
+                        decode_full_preview_with_options(&job.asset, false, &epoch_check)
+                    }
+                    CacheTier::Thumbnail(edge) => {
+                        decode_thumbnail_cancellable(&job.asset, edge, &epoch_check)
+                    }
                 };
 
                 // Re-check epoch after decode before inserting
@@ -218,9 +237,21 @@ impl ImageCache {
             full_cache,
             thumb_cache,
             request_epoch,
+            extended_metadata_enabled,
             queue,
             workers,
         }
+    }
+
+    /// Configures whether active single-view decodes should compute RGB histogram and slow RAW EXIF.
+    pub fn set_extended_metadata_enabled(&self, enabled: bool) {
+        self.extended_metadata_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Returns whether extended metadata/histogram computation is currently enabled.
+    pub fn extended_metadata_enabled(&self) -> bool {
+        self.extended_metadata_enabled.load(Ordering::Acquire)
     }
 
     /// Creates an `ImageCache` with default budgets (768 MB full, 128 MB thumb).
@@ -241,7 +272,11 @@ impl ImageCache {
             }
         }
 
-        let decoded = Arc::new(decode_full_preview(asset)?);
+        let decoded = Arc::new(decode_full_preview_with_options(
+            asset,
+            self.extended_metadata_enabled(),
+            &|| false,
+        )?);
         if let Ok(mut c) = self.full_cache.lock() {
             c.insert(key, Arc::clone(&decoded));
         }
@@ -254,6 +289,23 @@ impl ImageCache {
             .lock()
             .ok()
             .and_then(|mut c| c.get(&(asset_id, CacheTier::FullPreview)))
+    }
+
+    /// Checks whether a thumbnail is currently cached, or scales it in memory from a cached
+    /// full preview if available (avoiding disk I/O).
+    pub fn peek_or_scale_thumbnail(
+        &self,
+        asset_id: usize,
+        max_edge: u32,
+    ) -> Option<Arc<DecodedImage>> {
+        if let Some(hit) = self.peek_thumbnail(asset_id, max_edge) {
+            return Some(hit);
+        }
+        let full = self.peek_full(asset_id)?;
+        let scaled = scale_thumbnail_from_decoded(&full, max_edge).ok()?;
+        let arc_scaled = Arc::new(scaled);
+        self.insert_thumbnail(asset_id, max_edge, Arc::clone(&arc_scaled));
+        Some(arc_scaled)
     }
 
     /// Checks whether a thumbnail is currently cached.

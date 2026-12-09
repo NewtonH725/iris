@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -11,15 +12,23 @@ use gtk4::{gdk, gio, glib};
 use libadwaita as adw;
 
 use crate::core::cache::ImageCache;
-use crate::core::config::{resolve_selected_target_dir, AppConfig};
-use crate::core::culling::{
-    copy_to_target_dir, move_to_target_dir, restore_from_trash, trash_asset,
-    undo_selected_transfer, UndoAction, UndoManager,
+use crate::core::config::{
+    is_local_selected_sentinel, resolve_configured_target_dir, resolve_selected_target_dir,
+    AppConfig, LOCAL_SELEZIONATE_SENTINEL,
 };
-use crate::core::decoder::decode_full_preview;
-use crate::core::scanner::{scan_path, SortOrder};
-use crate::core::types::{CullingMetadata, DecodedImage, IrisResult, PhotoAsset, PickFlag};
-use crate::core::xmp::write_xmp_atomic;
+use crate::core::culling::{copy_to_target_dir, move_to_target_dir, UndoAction, UndoManager};
+use crate::core::decoder::{
+    decode_full_preview_with_options, populate_histogram_and_extended_exif,
+};
+use crate::core::scanner::{
+    read_xmp_batch, scan_path_with_options, SortOrder, DEFAULT_DEFER_XMP_THRESHOLD,
+};
+use crate::core::sync_queue::{IoSyncQueue, SyncQueueEvent};
+use crate::core::target_matcher::{list_target_entries, match_assets_against_target};
+use crate::core::types::{
+    CullingMetadata, DecodedImage, IrisError, IrisResult, PhotoAsset, PickFlag, TargetAssetStatus,
+    TargetFileRef, TargetSyncState,
+};
 use crate::ui::canvas::IrisCanvas;
 use crate::ui::exif_panel::{apply_kind_badge, format_exif_pill, ExifPanel};
 use crate::ui::filmstrip::IrisFilmstrip;
@@ -34,6 +43,91 @@ const SPINNER_DELAY_MS: u64 = 120;
 const FULLSCREEN_HIDE_MS: u64 = 2000;
 const FULLSCREEN_AUTOHIDE_DELAY: Duration = Duration::from_secs(5);
 const TOP_EDGE_TRIGGER_PX: f64 = 6.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct FilterCounts {
+    all: usize,
+    picked_only: usize,
+    hide_rejected: usize,
+    min_rating_1: usize,
+    min_rating_3: usize,
+    rating_5: usize,
+}
+
+impl FilterCounts {
+    fn from_assets(assets: &[PhotoAsset]) -> Self {
+        let mut counts = Self::default();
+        for a in assets {
+            counts.update_for_asset_change(None, Some(a.culling));
+        }
+        counts
+    }
+
+    fn from_store(store: &gio::ListStore) -> Self {
+        let mut counts = Self::default();
+        for i in 0..store.n_items() {
+            if let Some(po) = store.item(i).and_then(|o| o.downcast::<PhotoObject>().ok()) {
+                counts.update_for_asset_change(None, Some(po.culling()));
+            }
+        }
+        counts
+    }
+
+    fn update_for_asset_change(
+        &mut self,
+        old_meta: Option<CullingMetadata>,
+        new_meta: Option<CullingMetadata>,
+    ) {
+        if let Some(m) = old_meta {
+            self.all = self.all.saturating_sub(1);
+            if m.pick == PickFlag::Picked {
+                self.picked_only = self.picked_only.saturating_sub(1);
+            }
+            if m.pick != PickFlag::Rejected {
+                self.hide_rejected = self.hide_rejected.saturating_sub(1);
+            }
+            if m.rating >= 1 {
+                self.min_rating_1 = self.min_rating_1.saturating_sub(1);
+            }
+            if m.rating >= 3 {
+                self.min_rating_3 = self.min_rating_3.saturating_sub(1);
+            }
+            if m.rating == 5 {
+                self.rating_5 = self.rating_5.saturating_sub(1);
+            }
+        }
+        if let Some(m) = new_meta {
+            self.all += 1;
+            if m.pick == PickFlag::Picked {
+                self.picked_only += 1;
+            }
+            if m.pick != PickFlag::Rejected {
+                self.hide_rejected += 1;
+            }
+            if m.rating >= 1 {
+                self.min_rating_1 += 1;
+            }
+            if m.rating >= 3 {
+                self.min_rating_3 += 1;
+            }
+            if m.rating == 5 {
+                self.rating_5 += 1;
+            }
+        }
+    }
+
+    fn count_for(&self, mode: FilterMode) -> usize {
+        match mode {
+            FilterMode::All => self.all,
+            FilterMode::PickedOnly => self.picked_only,
+            FilterMode::HideRejected => self.hide_rejected,
+            FilterMode::MinRating(1) => self.min_rating_1,
+            FilterMode::MinRating(3) => self.min_rating_3,
+            FilterMode::MinRating(5) => self.rating_5,
+            FilterMode::MinRating(_) => self.all,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum FilterMode {
@@ -65,17 +159,35 @@ struct DecodeMsg {
     result: IrisResult<Arc<DecodedImage>>,
 }
 
+struct ExtendedMetaMsg {
+    asset_id: usize,
+    epoch: u64,
+    enriched: Arc<DecodedImage>,
+}
+
 struct WindowState {
     folder: Option<PathBuf>,
     selected_target_dir: Option<PathBuf>,
+    copy_include_jpg: bool,
+    auto_advance_on_pick: bool,
+    quick_cull_mode: bool,
     store: gio::ListStore,
     filter: gtk::CustomFilter,
     filter_model: gtk::FilterListModel,
     selection: gtk::SingleSelection,
     filter_mode: FilterMode,
+    filter_counts: FilterCounts,
     undo: UndoManager,
     cache: Arc<ImageCache>,
     decode_tx: async_channel::Sender<DecodeMsg>,
+    extended_tx: async_channel::Sender<ExtendedMetaMsg>,
+    io_queue: Option<IoSyncQueue>,
+    user_modified_asset_ids: HashSet<usize>,
+    xmp_hydration_epoch: u64,
+    target_scan_epoch: u64,
+    pending_direct_copy_asset_id: Option<usize>,
+    pending_direct_copy_auto_advance: bool,
+    target_queue_pending_count: usize,
     active_decode_asset_id: Option<usize>,
     spinner_timer: Option<glib::SourceId>,
     fullscreen_timer: Option<glib::SourceId>,
@@ -97,17 +209,31 @@ struct WindowState {
     counter_label: Option<gtk::Label>,
     kind_badge: Option<gtk::Label>,
     zoom_pill: Option<gtk::Label>,
+    quick_target_btn: Option<gtk::Button>,
+    quick_target_label: Option<gtk::Label>,
+    queue_pill: Option<gtk::Box>,
+    queue_spinner: Option<gtk::Spinner>,
+    queue_label: Option<gtk::Label>,
+    auto_advance_btn: Option<gtk::Button>,
+    quick_exit_btn: Option<gtk::Button>,
+    sidebar_btn: Option<gtk::ToggleButton>,
     app_menu_btn: Option<gtk::MenuButton>,
     filter_menu_btn: Option<gtk::MenuButton>,
     filter_btn_label: Option<gtk::Label>,
+    filter_mode_btns: Vec<(FilterMode, gtk::Button)>,
     batch_menu_btn: Option<gtk::MenuButton>,
     batch_dest_label: Option<gtk::Label>,
     batch_reset_btn: Option<gtk::Button>,
+    batch_include_jpg_btn: Option<gtk::Button>,
+    batch_auto_advance_btn: Option<gtk::Button>,
+    batch_remove_target_btn: Option<gtk::Button>,
+    batch_retry_btn: Option<gtk::Button>,
     thumb_scale: Option<gtk::Scale>,
     zoom_bar: Option<Rc<IrisZoomBar>>,
     grid_toggle_btn: Option<gtk::ToggleButton>,
     filmstrip_toggle_btn: Option<gtk::ToggleButton>,
     pill_box: Option<gtk::Box>,
+    pill_pick_btn: Option<gtk::Button>,
     pill_pick_badge: Option<gtk::Label>,
     pill_star_btns: Vec<gtk::Button>,
     exif_pill: Option<gtk::Label>,
@@ -126,17 +252,30 @@ impl Default for WindowState {
         let filter_model = gtk::FilterListModel::new(Some(store.clone()), Some(filter.clone()));
         let selection = gtk::SingleSelection::new(Some(filter_model.clone()));
         let (decode_tx, _) = async_channel::unbounded();
+        let (extended_tx, _) = async_channel::unbounded();
         Self {
             folder: None,
             selected_target_dir: None,
+            copy_include_jpg: true,
+            auto_advance_on_pick: false,
+            quick_cull_mode: false,
             store,
             filter,
             filter_model,
             selection,
             filter_mode: FilterMode::All,
+            filter_counts: FilterCounts::default(),
             undo: UndoManager::new(),
             cache: Arc::new(ImageCache::with_defaults()),
             decode_tx,
+            extended_tx,
+            io_queue: None,
+            user_modified_asset_ids: HashSet::new(),
+            xmp_hydration_epoch: 0,
+            target_scan_epoch: 0,
+            pending_direct_copy_asset_id: None,
+            pending_direct_copy_auto_advance: false,
+            target_queue_pending_count: 0,
             active_decode_asset_id: None,
             spinner_timer: None,
             fullscreen_timer: None,
@@ -158,17 +297,31 @@ impl Default for WindowState {
             counter_label: None,
             kind_badge: None,
             zoom_pill: None,
+            quick_target_btn: None,
+            quick_target_label: None,
+            queue_pill: None,
+            queue_spinner: None,
+            queue_label: None,
+            auto_advance_btn: None,
+            quick_exit_btn: None,
+            sidebar_btn: None,
             app_menu_btn: None,
             filter_menu_btn: None,
             filter_btn_label: None,
+            filter_mode_btns: Vec::new(),
             batch_menu_btn: None,
             batch_dest_label: None,
             batch_reset_btn: None,
+            batch_include_jpg_btn: None,
+            batch_auto_advance_btn: None,
+            batch_remove_target_btn: None,
+            batch_retry_btn: None,
             thumb_scale: None,
             zoom_bar: None,
             grid_toggle_btn: None,
             filmstrip_toggle_btn: None,
             pill_box: None,
+            pill_pick_btn: None,
             pill_pick_badge: None,
             pill_star_btns: Vec::new(),
             exif_pill: None,
@@ -246,7 +399,11 @@ impl IrisWindow {
     pub fn open_path(&self, path: PathBuf) {
         let (tx, rx) = async_channel::bounded::<IrisResult<crate::core::scanner::ScanResult>>(1);
         std::thread::spawn(move || {
-            let res = scan_path(&path, SortOrder::NaturalName);
+            let res = scan_path_with_options(
+                &path,
+                SortOrder::NaturalName,
+                Some(DEFAULT_DEFER_XMP_THRESHOLD),
+            );
             let _ = tx.send_blocking(res);
         });
 
@@ -262,12 +419,22 @@ impl IrisWindow {
                         return;
                     }
                     let start_idx = scan.selected_index.unwrap_or(0) as u32;
+                    let counts = FilterCounts::from_assets(&scan.assets);
                     let objects: Vec<PhotoObject> =
                         scan.assets.iter().map(PhotoObject::from_asset).collect();
 
-                    let (store, selection, stack, canvas) = {
+                    let (store, selection, stack, canvas, hydration_epoch) = {
                         let mut st = win.imp().state.borrow_mut();
+                        if let Some(ref q) = st.io_queue {
+                            q.clear_all_pending();
+                        }
+                        st.xmp_hydration_epoch = st.xmp_hydration_epoch.wrapping_add(1);
+                        st.target_scan_epoch = st.target_scan_epoch.wrapping_add(1);
+                        st.pending_direct_copy_asset_id = None;
+                        st.pending_direct_copy_auto_advance = false;
+                        st.user_modified_asset_ids.clear();
                         st.folder = Some(scan.directory);
+                        st.filter_counts = counts;
                         st.undo.clear();
                         st.cache.clear();
                         st.active_decode_asset_id = None;
@@ -276,11 +443,13 @@ impl IrisWindow {
                             st.selection.clone(),
                             st.stack.clone(),
                             st.canvas.clone(),
+                            st.xmp_hydration_epoch,
                         )
                     };
 
                     store.remove_all();
                     store.extend_from_slice(&objects);
+                    win.refresh_filter_menu_counts();
 
                     if let Some(st_widget) = stack {
                         st_widget.set_visible_child_name("single");
@@ -293,6 +462,11 @@ impl IrisWindow {
                     if let Some(c) = canvas {
                         c.grab_focus();
                     }
+
+                    if scan.needs_background_xmp_hydration {
+                        win.hydrate_xmp_in_background(scan.assets, hydration_epoch);
+                    }
+                    win.refresh_target_backup_statuses();
                 }
                 Ok(Err(e)) => {
                     win.show_toast(&format!("Impossibile aprire il percorso: {e}"));
@@ -302,15 +476,87 @@ impl IrisWindow {
         });
     }
 
+    fn hydrate_xmp_in_background(&self, assets: Vec<PhotoAsset>, hydration_epoch: u64) {
+        let (tx, rx) = async_channel::bounded::<Vec<(usize, CullingMetadata)>>(1);
+        std::thread::spawn(move || {
+            let loaded = read_xmp_batch(&assets);
+            let _ = tx.send_blocking(loaded);
+        });
+
+        let win_weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            let Ok(loaded) = rx.recv().await else {
+                return;
+            };
+            if loaded.is_empty() {
+                return;
+            }
+            let (store, filter, modified_ids, current_epoch) = {
+                let st = win.imp().state.borrow();
+                (
+                    st.store.clone(),
+                    st.filter.clone(),
+                    st.user_modified_asset_ids.clone(),
+                    st.xmp_hydration_epoch,
+                )
+            };
+            if current_epoch != hydration_epoch {
+                return;
+            }
+
+            let loaded_map: std::collections::HashMap<usize, CullingMetadata> =
+                loaded.into_iter().collect();
+            let mut any_changed = false;
+            for i in 0..store.n_items() {
+                if let Some(po) = store.item(i).and_then(|o| o.downcast::<PhotoObject>().ok()) {
+                    let id = po.asset_id() as usize;
+                    if modified_ids.contains(&id) {
+                        continue;
+                    }
+                    if let Some(&meta) = loaded_map.get(&id) {
+                        if po.culling() != meta {
+                            po.update_culling(meta, None);
+                            any_changed = true;
+                        }
+                    }
+                }
+            }
+
+            if any_changed {
+                let updated_counts = FilterCounts::from_store(&store);
+                win.imp().state.borrow_mut().filter_counts = updated_counts;
+                win.refresh_filter_menu_counts();
+                filter.changed(gtk::FilterChange::Different);
+                if let Some((_, po)) = win.current_photo_object() {
+                    win.update_pill_culling(&po);
+                }
+            }
+        });
+    }
+
     fn build_ui(&self, cfg: &AppConfig) {
         self.register_window_actions(cfg);
 
         let (decode_tx, decode_rx) = async_channel::unbounded::<DecodeMsg>();
+        let (extended_tx, extended_rx) = async_channel::unbounded::<ExtendedMetaMsg>();
+        let (sync_tx, sync_rx) = async_channel::unbounded::<SyncQueueEvent>();
+        let io_queue = IoSyncQueue::new(sync_tx);
+
         let (selection, cache) = {
             let mut st = self.imp().state.borrow_mut();
             st.decode_tx = decode_tx;
+            st.extended_tx = extended_tx;
+            st.io_queue = Some(io_queue);
             st.selected_target_dir = cfg.selected_target_dir.clone();
+            st.copy_include_jpg = cfg.copy_include_jpg;
+            st.auto_advance_on_pick = cfg.auto_advance_on_pick;
+            st.quick_cull_mode = cfg.quick_cull_mode;
             st.auto_hide_headerbar_fullscreen = cfg.auto_hide_headerbar_fullscreen;
+            st.cache
+                .set_extended_metadata_enabled(cfg.exif_panel_open && !cfg.quick_cull_mode);
             (st.selection.clone(), Arc::clone(&st.cache))
         };
 
@@ -319,6 +565,24 @@ impl IrisWindow {
             while let Ok(msg) = decode_rx.recv().await {
                 if let Some(win) = win_weak.upgrade() {
                     win.on_decode_finished(msg);
+                }
+            }
+        });
+
+        let win_weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            while let Ok(msg) = extended_rx.recv().await {
+                if let Some(win) = win_weak.upgrade() {
+                    win.on_extended_metadata_ready(msg);
+                }
+            }
+        });
+
+        let win_weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            while let Ok(ev) = sync_rx.recv().await {
+                if let Some(win) = win_weak.upgrade() {
+                    win.on_sync_queue_event(ev);
                 }
             }
         });
@@ -407,7 +671,7 @@ impl IrisWindow {
             }
         });
 
-        // Bottom floating pill: Pick badge + clickable 5 stars + EXIF summary
+        // Bottom floating pill: Pick/Target badge + clickable 5 stars + EXIF summary
         let pill_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         pill_box.add_css_class("iris-pill-box");
         pill_box.set_halign(gtk::Align::Center);
@@ -416,9 +680,19 @@ impl IrisWindow {
         pill_box.set_visible(false);
 
         let pill_pick_badge = gtk::Label::new(None);
-        pill_pick_badge.add_css_class("iris-pick-dot");
-        pill_pick_badge.set_visible(false);
-        pill_box.append(&pill_pick_badge);
+        let pill_pick_btn = gtk::Button::new();
+        pill_pick_btn.set_child(Some(&pill_pick_badge));
+        pill_pick_btn.add_css_class("flat");
+        pill_pick_btn.add_css_class("iris-pill-badge-btn");
+        pill_pick_btn.set_focusable(false);
+        pill_pick_btn.set_visible(false);
+        let win_weak = self.downgrade();
+        pill_pick_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                win.on_pill_badge_clicked();
+            }
+        });
+        pill_box.append(&pill_pick_btn);
 
         let mut pill_star_btns = Vec::with_capacity(5);
         let stars_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -493,18 +767,24 @@ impl IrisWindow {
         single_container.append(filmstrip.widget());
 
         // Grid View
-        let win_weak = self.downgrade();
+        let win_weak_act = self.downgrade();
+        let win_weak_rm = self.downgrade();
         let grid_view = Rc::new(IrisGridView::new(
             &selection,
             Arc::clone(&cache),
             move |pos| {
-                if let Some(win) = win_weak.upgrade() {
+                if let Some(win) = win_weak_act.upgrade() {
                     win.open_single_at(pos, true);
+                }
+            },
+            move |asset_id| {
+                if let Some(win) = win_weak_rm.upgrade() {
+                    win.request_remove_target_copy(asset_id);
                 }
             },
         ));
         grid_view.set_thumb_size(cfg.grid_thumb_size as i32);
-        if cfg.filmstrip_open {
+        if cfg.filmstrip_open && !cfg.quick_cull_mode {
             filmstrip.set_revealed(true);
         }
 
@@ -532,6 +812,23 @@ impl IrisWindow {
             }
         });
 
+        let quick_target_label = gtk::Label::new(Some("Target…"));
+        quick_target_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        quick_target_label.set_max_width_chars(20);
+        let quick_target_btn = gtk::Button::new();
+        quick_target_btn.set_child(Some(&quick_target_label));
+        quick_target_btn.add_css_class("flat");
+        quick_target_btn.add_css_class("iris-quick-target-prompt");
+        quick_target_btn.set_focusable(false);
+        quick_target_btn.set_visible(false);
+        quick_target_btn.set_tooltip_text(Some("Seleziona cartella Target"));
+        let win_weak = self.downgrade();
+        quick_target_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                win.show_select_selected_folder_dialog();
+            }
+        });
+
         let title_label = gtk::Label::new(Some("Iris"));
         title_label.add_css_class("heading");
         title_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
@@ -549,15 +846,51 @@ impl IrisWindow {
         zoom_pill.add_css_class("iris-zoom-pill");
         zoom_pill.set_visible(false);
 
+        let queue_spinner = gtk::Spinner::new();
+        queue_spinner.set_size_request(12, 12);
+        let queue_label = gtk::Label::new(Some("Coda: 0"));
+        let queue_pill = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        queue_pill.add_css_class("iris-queue-pill");
+        queue_pill.append(&queue_spinner);
+        queue_pill.append(&queue_label);
+        queue_pill.set_visible(false);
+
         let left_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         left_box.append(&open_btn);
+        left_box.append(&quick_target_btn);
         left_box.append(&title_label);
         left_box.append(&counter_label);
         left_box.append(&kind_badge);
         left_box.append(&zoom_pill);
+        left_box.append(&queue_pill);
         header_bar.pack_start(&left_box);
 
         // Right HeaderBar controls
+        let auto_advance_btn = gtk::Button::with_label("Auto");
+        auto_advance_btn.add_css_class("flat");
+        auto_advance_btn.add_css_class("iris-quick-pill-idle");
+        auto_advance_btn.set_focusable(false);
+        auto_advance_btn.set_tooltip_text(Some("Auto-Advance dopo Pick (Shift+A)"));
+        let win_weak = self.downgrade();
+        auto_advance_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                win.toggle_auto_advance_on_pick();
+            }
+        });
+
+        let quick_exit_btn = gtk::Button::with_label("Quick");
+        quick_exit_btn.add_css_class("flat");
+        quick_exit_btn.add_css_class("iris-quick-pill");
+        quick_exit_btn.set_focusable(false);
+        quick_exit_btn.set_visible(cfg.quick_cull_mode);
+        quick_exit_btn.set_tooltip_text(Some("Esci da Modalità Quick Cull (Q)"));
+        let win_weak = self.downgrade();
+        quick_exit_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                win.toggle_quick_cull_mode();
+            }
+        });
+
         let fullscreen_btn = gtk::Button::from_icon_name("view-fullscreen-symbolic");
         fullscreen_btn.set_tooltip_text(Some("Schermo intero (F11)"));
         let win_weak = self.downgrade();
@@ -609,8 +942,16 @@ impl IrisWindow {
             }
         });
 
-        let (filter_menu_btn, filter_btn_label) = self.build_filter_menu();
-        let (batch_menu_btn, batch_dest_label, batch_reset_btn) = self.build_batch_menu();
+        let (filter_menu_btn, filter_btn_label, filter_mode_btns) = self.build_filter_menu();
+        let (
+            batch_menu_btn,
+            batch_dest_label,
+            batch_reset_btn,
+            batch_include_jpg_btn,
+            batch_auto_advance_btn,
+            batch_remove_target_btn,
+            batch_retry_btn,
+        ) = self.build_batch_menu();
         let app_menu_btn = self.build_app_menu();
 
         header_bar.pack_end(&app_menu_btn);
@@ -621,11 +962,13 @@ impl IrisWindow {
         header_bar.pack_end(&filmstrip_toggle_btn);
         header_bar.pack_end(&grid_toggle_btn);
         header_bar.pack_end(&thumb_scale);
+        header_bar.pack_end(&quick_exit_btn);
+        header_bar.pack_end(&auto_advance_btn);
 
         let exif_panel = Rc::new(ExifPanel::new());
         let split_view = adw::OverlaySplitView::builder()
             .sidebar_position(gtk::PackType::End)
-            .show_sidebar(cfg.exif_panel_open)
+            .show_sidebar(cfg.exif_panel_open && !cfg.quick_cull_mode)
             .content(&stack)
             .sidebar(exif_panel.widget())
             .build();
@@ -634,6 +977,12 @@ impl IrisWindow {
             .bidirectional()
             .sync_create()
             .build();
+        let win_weak = self.downgrade();
+        split_view.connect_show_sidebar_notify(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                win.on_exif_visibility_changed();
+            }
+        });
 
         let root_toolbar_view = adw::ToolbarView::new();
         root_toolbar_view.set_top_bar_style(adw::ToolbarStyle::Flat);
@@ -659,17 +1008,31 @@ impl IrisWindow {
             st.counter_label = Some(counter_label);
             st.kind_badge = Some(kind_badge);
             st.zoom_pill = Some(zoom_pill);
+            st.quick_target_btn = Some(quick_target_btn);
+            st.quick_target_label = Some(quick_target_label);
+            st.queue_pill = Some(queue_pill);
+            st.queue_spinner = Some(queue_spinner);
+            st.queue_label = Some(queue_label);
+            st.auto_advance_btn = Some(auto_advance_btn);
+            st.quick_exit_btn = Some(quick_exit_btn);
+            st.sidebar_btn = Some(sidebar_btn);
             st.app_menu_btn = Some(app_menu_btn);
             st.filter_menu_btn = Some(filter_menu_btn);
             st.filter_btn_label = Some(filter_btn_label);
+            st.filter_mode_btns = filter_mode_btns;
             st.batch_menu_btn = Some(batch_menu_btn);
             st.batch_dest_label = Some(batch_dest_label);
             st.batch_reset_btn = Some(batch_reset_btn);
+            st.batch_include_jpg_btn = Some(batch_include_jpg_btn);
+            st.batch_auto_advance_btn = Some(batch_auto_advance_btn);
+            st.batch_remove_target_btn = Some(batch_remove_target_btn);
+            st.batch_retry_btn = Some(batch_retry_btn);
             st.thumb_scale = Some(thumb_scale);
             st.zoom_bar = Some(zoom_bar);
             st.grid_toggle_btn = Some(grid_toggle_btn);
             st.filmstrip_toggle_btn = Some(filmstrip_toggle_btn);
             st.pill_box = Some(pill_box);
+            st.pill_pick_btn = Some(pill_pick_btn);
             st.pill_pick_badge = Some(pill_pick_badge);
             st.pill_star_btns = pill_star_btns;
             st.exif_pill = Some(exif_pill);
@@ -689,6 +1052,7 @@ impl IrisWindow {
         });
 
         self.refresh_batch_dest_ui();
+        self.apply_quick_cull_and_auto_ui();
         self.setup_shortcuts();
         self.setup_drop_target();
         self.setup_fullscreen_motion();
@@ -749,6 +1113,19 @@ impl IrisWindow {
             }
         });
         self.add_action(&auto_hide_action);
+
+        let quick_cull_action = gio::SimpleAction::new_stateful(
+            "quick-cull-mode",
+            None,
+            &cfg.quick_cull_mode.to_variant(),
+        );
+        let win_weak = self.downgrade();
+        quick_cull_action.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                win.toggle_quick_cull_mode();
+            }
+        });
+        self.add_action(&quick_cull_action);
 
         let guide_action = gio::SimpleAction::new("show-guide", None);
         let win_weak = self.downgrade();
@@ -817,6 +1194,7 @@ impl IrisWindow {
         menu.append_section(None, &files_section);
 
         let view_section = gio::Menu::new();
+        view_section.append(Some("Modalità Quick Cull (Q)"), Some("win.quick-cull-mode"));
         view_section.append(
             Some("Nascondi automaticamente barra dei menù se a schermo intero"),
             Some("win.auto-hide-headerbar-fullscreen"),
@@ -887,12 +1265,15 @@ impl IrisWindow {
                 .unwrap_or(210);
             cfg.selected_target_dir = st.selected_target_dir.clone();
             cfg.auto_hide_headerbar_fullscreen = st.auto_hide_headerbar_fullscreen;
+            cfg.copy_include_jpg = st.copy_include_jpg;
+            cfg.auto_advance_on_pick = st.auto_advance_on_pick;
+            cfg.quick_cull_mode = st.quick_cull_mode;
             let _ = cfg.save();
             glib::Propagation::Proceed
         });
     }
 
-    fn build_filter_menu(&self) -> (gtk::MenuButton, gtk::Label) {
+    fn build_filter_menu(&self) -> (gtk::MenuButton, gtk::Label, Vec<(FilterMode, gtk::Button)>) {
         let lbl = gtk::Label::new(Some("Tutte"));
         let box_inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let icon = gtk::Image::from_icon_name("funnel-symbolic");
@@ -915,6 +1296,7 @@ impl IrisWindow {
             FilterMode::MinRating(5),
         ];
 
+        let mut mode_btns = Vec::with_capacity(modes.len());
         for mode in modes {
             let btn = gtk::Button::with_label(mode.label());
             btn.add_css_class("flat");
@@ -929,6 +1311,7 @@ impl IrisWindow {
                 }
             });
             vbox.append(&btn);
+            mode_btns.push((mode, btn));
         }
 
         popover.set_child(Some(&vbox));
@@ -937,10 +1320,59 @@ impl IrisWindow {
             .popover(&popover)
             .tooltip_text("Filtra foto")
             .build();
-        (menu_btn, lbl)
+        (menu_btn, lbl, mode_btns)
     }
 
-    fn build_batch_menu(&self) -> (gtk::MenuButton, gtk::Label, gtk::Button) {
+    fn refresh_filter_menu_counts(&self) {
+        let (counts, btns) = {
+            let st = self.imp().state.borrow();
+            (st.filter_counts, st.filter_mode_btns.clone())
+        };
+        for (mode, btn) in btns {
+            let cnt = counts.count_for(mode);
+            btn.set_label(&format!("{} ({cnt})", mode.label()));
+        }
+    }
+
+    fn make_popover_btn(
+        &self,
+        popover: &gtk::Popover,
+        title: &str,
+        close_on_click: bool,
+        on_click: impl Fn(&IrisWindow) + 'static,
+    ) -> gtk::Button {
+        let btn = gtk::Button::with_label(title);
+        btn.add_css_class("flat");
+        if let Some(child_lbl) = btn.child().and_downcast::<gtk::Label>() {
+            child_lbl.set_xalign(0.0);
+        }
+        let win_weak = self.downgrade();
+        let pop_weak = popover.downgrade();
+        btn.connect_clicked(move |_| {
+            if close_on_click {
+                if let Some(pop) = pop_weak.upgrade() {
+                    pop.popdown();
+                }
+            }
+            if let Some(win) = win_weak.upgrade() {
+                on_click(&win);
+            }
+        });
+        btn
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn build_batch_menu(
+        &self,
+    ) -> (
+        gtk::MenuButton,
+        gtk::Label,
+        gtk::Button,
+        gtk::Button,
+        gtk::Button,
+        gtk::Button,
+        gtk::Button,
+    ) {
         let popover = gtk::Popover::new();
         let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
         vbox.set_margin_top(6);
@@ -948,38 +1380,7 @@ impl IrisWindow {
         vbox.set_margin_start(6);
         vbox.set_margin_end(6);
 
-        type BatchMenuItem = (&'static str, fn(&IrisWindow));
-        let items: &[BatchMenuItem] = &[
-            ("Copia tutte le Picked in Selezionate/", |w| {
-                w.batch_selected(true, false)
-            }),
-            ("Sposta tutte le Picked in Selezionate/", |w| {
-                w.batch_selected(true, true)
-            }),
-            ("Copia foto con ≥ 3 stelle in Selezionate/", |w| {
-                w.batch_selected(false, false)
-            }),
-        ];
-
-        for &(title, action) in items {
-            let btn = gtk::Button::with_label(title);
-            btn.add_css_class("flat");
-            let win_weak = self.downgrade();
-            let pop_weak = popover.downgrade();
-            btn.connect_clicked(move |_| {
-                if let Some(pop) = pop_weak.upgrade() {
-                    pop.popdown();
-                }
-                if let Some(win) = win_weak.upgrade() {
-                    action(&win);
-                }
-            });
-            vbox.append(&btn);
-        }
-
-        vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-
-        let dest_lbl = gtk::Label::new(Some("Destinazione: ./Selezionate"));
+        let dest_lbl = gtk::Label::new(Some("Target: Scegli Target…"));
         dest_lbl.add_css_class("dim-label");
         dest_lbl.add_css_class("caption");
         dest_lbl.set_xalign(0.0);
@@ -990,43 +1391,188 @@ impl IrisWindow {
         dest_lbl.set_margin_top(2);
         vbox.append(&dest_lbl);
 
-        let reset_btn = gtk::Button::with_label("Ripristina predefinita (Selezionate/)");
-        reset_btn.add_css_class("flat");
+        vbox.append(
+            &self.make_popover_btn(&popover, "Scegli cartella Target…", true, |w| {
+                w.show_select_selected_folder_dialog()
+            }),
+        );
+        vbox.append(&self.make_popover_btn(
+            &popover,
+            "Usa Selezionate/ in cartella corrente",
+            true,
+            |w| w.use_local_selected_folder(),
+        ));
+
+        let reset_btn = self.make_popover_btn(
+            &popover,
+            "Chiedi Target alla prossima selezione",
+            true,
+            |w| w.reset_selected_target_dir(),
+        );
         reset_btn.set_visible(false);
-        let win_weak = self.downgrade();
-        let pop_weak = popover.downgrade();
-        reset_btn.connect_clicked(move |_| {
-            if let Some(pop) = pop_weak.upgrade() {
-                pop.popdown();
-            }
-            if let Some(win) = win_weak.upgrade() {
-                win.reset_selected_target_dir();
-            }
-        });
         vbox.append(&reset_btn);
+
+        vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+        let include_jpg_btn =
+            self.make_popover_btn(&popover, "[✓] Copia anche JPG abbinato", false, |w| {
+                w.toggle_copy_include_jpg()
+            });
+        vbox.append(&include_jpg_btn);
+
+        let auto_advance_btn = self.make_popover_btn(
+            &popover,
+            "[ ] Auto-Advance dopo Pick (Shift+A)",
+            false,
+            |w| w.toggle_auto_advance_on_pick(),
+        );
+        vbox.append(&auto_advance_btn);
+
+        vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+        let remove_target_btn = self.make_popover_btn(
+            &popover,
+            "Rimuovi copia da Target (Shift+Canc)",
+            true,
+            |w| {
+                if let Some((_, po)) = w.current_photo_object() {
+                    w.request_remove_target_copy(po.asset_id() as usize);
+                }
+            },
+        );
+        remove_target_btn.add_css_class("destructive-action");
+        remove_target_btn.set_visible(false);
+        vbox.append(&remove_target_btn);
+
+        let retry_btn = self.make_popover_btn(&popover, "Riprova copie fallite", true, |w| {
+            w.retry_failed_target_copies()
+        });
+        retry_btn.set_visible(false);
+        vbox.append(&retry_btn);
+
+        vbox.append(
+            &self.make_popover_btn(&popover, "Copia corrente (Shift+C)", true, |w| {
+                w.transfer_current_to_selected(false)
+            }),
+        );
+        vbox.append(
+            &self.make_popover_btn(&popover, "Sposta corrente (Shift+M)", true, |w| {
+                w.transfer_current_to_selected(true)
+            }),
+        );
+
+        vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+        vbox.append(&self.make_popover_btn(
+            &popover,
+            "Copia tutte le Picked in Selezionate/",
+            true,
+            |w| w.batch_selected(true, false),
+        ));
+        vbox.append(&self.make_popover_btn(
+            &popover,
+            "Sposta tutte le Picked in Selezionate/",
+            true,
+            |w| w.batch_selected(true, true),
+        ));
+        vbox.append(&self.make_popover_btn(
+            &popover,
+            "Copia foto con ≥ 3 stelle in Selezionate/",
+            true,
+            |w| w.batch_selected(false, false),
+        ));
 
         popover.set_child(Some(&vbox));
         let menu_btn = gtk::MenuButton::builder()
             .icon_name("edit-copy-symbolic")
             .popover(&popover)
-            .tooltip_text("Azioni Selezionate/")
+            .tooltip_text("Azioni Target / Selezionate")
             .build();
-        (menu_btn, dest_lbl, reset_btn)
+        (
+            menu_btn,
+            dest_lbl,
+            reset_btn,
+            include_jpg_btn,
+            auto_advance_btn,
+            remove_target_btn,
+            retry_btn,
+        )
+    }
+
+    fn target_display_name(&self) -> (String, bool) {
+        let st = self.imp().state.borrow();
+        match st.selected_target_dir.as_ref() {
+            None => ("Scegli Target…".to_string(), false),
+            Some(p) if p.as_os_str().is_empty() => ("Scegli Target…".to_string(), false),
+            Some(p) if is_local_selected_sentinel(Some(p)) => {
+                ("Selezionate (cartella corrente)".to_string(), true)
+            }
+            Some(p) => {
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| p.display().to_string());
+                (name, true)
+            }
+        }
     }
 
     fn refresh_batch_dest_ui(&self) {
-        let st = self.imp().state.borrow();
-        let (text, has_custom) = match st.selected_target_dir.as_ref() {
-            Some(path) if !path.as_os_str().is_empty() => {
-                (format!("Destinazione: {}", path.display()), true)
+        let (display, has_target) = self.target_display_name();
+        let current_backed_up = self
+            .current_photo_object()
+            .is_some_and(|(_, po)| po.target_status().is_backed_up());
+        let (failed_count, include_jpg, auto_advance) = {
+            let st = self.imp().state.borrow();
+            let mut failed = 0usize;
+            for i in 0..st.store.n_items() {
+                if let Some(po) = st
+                    .store
+                    .item(i)
+                    .and_then(|o| o.downcast::<PhotoObject>().ok())
+                {
+                    if po.target_status().state == TargetSyncState::Error {
+                        failed += 1;
+                    }
+                }
             }
-            _ => ("Destinazione: ./Selezionate".to_string(), false),
+            (failed, st.copy_include_jpg, st.auto_advance_on_pick)
         };
+
+        let st = self.imp().state.borrow();
         if let Some(lbl) = &st.batch_dest_label {
-            lbl.set_text(&text);
+            lbl.set_text(&format!("Cartella Target: {display}"));
         }
         if let Some(btn) = &st.batch_reset_btn {
-            btn.set_visible(has_custom);
+            btn.set_visible(has_target);
+        }
+        if let Some(btn) = &st.batch_include_jpg_btn {
+            let mark = if include_jpg { "✓" } else { " " };
+            btn.set_label(&format!("[{mark}] Copia anche JPG abbinato"));
+        }
+        if let Some(btn) = &st.batch_auto_advance_btn {
+            let mark = if auto_advance { "✓" } else { " " };
+            btn.set_label(&format!("[{mark}] Auto-Advance dopo Pick (Shift+A)"));
+        }
+        if let Some(btn) = &st.batch_remove_target_btn {
+            btn.set_visible(current_backed_up);
+        }
+        if let Some(btn) = &st.batch_retry_btn {
+            btn.set_visible(failed_count > 0);
+            btn.set_label(&format!("Riprova copie fallite ({failed_count})"));
+        }
+        if let (Some(qbtn), Some(qlbl)) = (&st.quick_target_btn, &st.quick_target_label) {
+            qbtn.remove_css_class("iris-quick-target-ready");
+            qbtn.remove_css_class("iris-quick-target-prompt");
+            if has_target {
+                qbtn.add_css_class("iris-quick-target-ready");
+                qlbl.set_text(&format!("Target: {display}"));
+            } else {
+                qbtn.add_css_class("iris-quick-target-prompt");
+                qlbl.set_text("Target…");
+            }
         }
     }
 
@@ -1157,22 +1703,25 @@ impl IrisWindow {
 
         self.update_header_meta(&asset, pos as usize, total as usize, total_all as usize);
         self.update_pill_culling(&photo_obj);
+        self.refresh_batch_dest_ui();
 
         if let Some(decoded) = cache.peek_full(asset.id) {
             self.imp().state.borrow_mut().active_decode_asset_id = None;
             self.hide_spinner();
             self.apply_decoded(&asset, &decoded);
+            self.maybe_enrich_extended_metadata(&asset, &decoded, cache.current_epoch());
             self.prefetch_neighbors(pos, total);
             return;
         }
 
-        {
+        let extended_enabled = {
             let mut st = self.imp().state.borrow_mut();
             if st.active_decode_asset_id == Some(asset.id) {
                 return;
             }
             st.active_decode_asset_id = Some(asset.id);
-        }
+            st.cache.extended_metadata_enabled()
+        };
 
         let epoch = cache.advance_epoch();
         let win_weak = self.downgrade();
@@ -1190,11 +1739,15 @@ impl IrisWindow {
         self.imp().state.borrow_mut().spinner_timer = Some(timer_id);
 
         let asset_id = asset.id;
+        let cache_for_bg = Arc::clone(&cache);
         rayon::spawn(move || {
-            let res = decode_full_preview(&asset).map(Arc::new);
+            let res = decode_full_preview_with_options(&asset, extended_enabled, &|| {
+                cache_for_bg.current_epoch() != epoch
+            })
+            .map(Arc::new);
             if let Ok(ref img) = res {
-                if cache.current_epoch() == epoch {
-                    cache.insert_full(asset_id, Arc::clone(img));
+                if cache_for_bg.current_epoch() == epoch {
+                    cache_for_bg.insert_full(asset_id, Arc::clone(img));
                 }
             }
             let _ = decode_tx.send_blocking(DecodeMsg {
@@ -1257,8 +1810,10 @@ impl IrisWindow {
         match msg.result {
             Ok(decoded) => {
                 self.apply_decoded(&asset, &decoded);
+                self.maybe_enrich_extended_metadata(&asset, &decoded, current_epoch);
                 self.prefetch_neighbors(pos, total);
             }
+            Err(IrisError::Cancelled) => {}
             Err(e) => {
                 self.show_toast(&format!("Errore decodifica {}: {e}", asset.stem));
             }
@@ -1278,27 +1833,134 @@ impl IrisWindow {
             pill.set_text(&text);
         }
         if let Some(pb) = &st.pill_box {
-            pb.set_visible(st.pill_enabled);
+            pb.set_visible(st.pill_enabled && !st.quick_cull_mode);
+        }
+    }
+
+    fn maybe_enrich_extended_metadata(
+        &self,
+        asset: &PhotoAsset,
+        decoded: &Arc<DecodedImage>,
+        epoch: u64,
+    ) {
+        if decoded.is_extended_metadata_ready {
+            return;
+        }
+        let (should_enrich, cache, extended_tx) = {
+            let st = self.imp().state.borrow();
+            let exif_open = st.split_view.as_ref().is_some_and(|s| s.shows_sidebar());
+            (
+                exif_open && !st.quick_cull_mode,
+                Arc::clone(&st.cache),
+                st.extended_tx.clone(),
+            )
+        };
+        if !should_enrich {
+            return;
+        }
+        let asset_bg = asset.clone();
+        let decoded_bg = Arc::clone(decoded);
+        rayon::spawn(move || {
+            if cache.current_epoch() != epoch {
+                return;
+            }
+            let enriched = Arc::new(populate_histogram_and_extended_exif(&asset_bg, &decoded_bg));
+            if cache.current_epoch() != epoch {
+                return;
+            }
+            cache.insert_full(asset_bg.id, Arc::clone(&enriched));
+            let _ = extended_tx.send_blocking(ExtendedMetaMsg {
+                asset_id: asset_bg.id,
+                epoch,
+                enriched,
+            });
+        });
+    }
+
+    fn on_extended_metadata_ready(&self, msg: ExtendedMetaMsg) {
+        let Some((_, photo_obj)) = self.current_photo_object() else {
+            return;
+        };
+        let Some(asset) = photo_obj.asset() else {
+            return;
+        };
+        let current_epoch = self.imp().state.borrow().cache.current_epoch();
+        if msg.epoch != current_epoch || msg.asset_id != asset.id {
+            return;
+        }
+        let st = self.imp().state.borrow();
+        if let Some(panel) = &st.exif_panel {
+            panel.update(&asset, &msg.enriched);
+        }
+        if let Some(pill) = &st.exif_pill {
+            pill.set_text(&format_exif_pill(&msg.enriched.exif));
+        }
+    }
+
+    fn on_exif_visibility_changed(&self) {
+        let (exif_open, quick_cull, cache) = {
+            let st = self.imp().state.borrow();
+            let exif_open = st.split_view.as_ref().is_some_and(|s| s.shows_sidebar());
+            (exif_open, st.quick_cull_mode, Arc::clone(&st.cache))
+        };
+        let enabled = exif_open && !quick_cull;
+        cache.set_extended_metadata_enabled(enabled);
+        if enabled {
+            if let Some((_, po)) = self.current_photo_object() {
+                if let Some(asset) = po.asset() {
+                    if let Some(decoded) = cache.peek_full(asset.id) {
+                        if !decoded.is_extended_metadata_ready {
+                            self.maybe_enrich_extended_metadata(
+                                &asset,
+                                &decoded,
+                                cache.current_epoch(),
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
     fn update_pill_culling(&self, po: &PhotoObject) {
+        let status = po.target_status();
+        let pick = PickFlag::from_u8(po.pick_flag());
         let st = self.imp().state.borrow();
-        if let Some(badge) = &st.pill_pick_badge {
-            badge.remove_css_class("iris-pick-dot-picked");
-            badge.remove_css_class("iris-pick-dot-rejected");
-            match PickFlag::from_u8(po.pick_flag()) {
+        if let (Some(btn), Some(badge)) = (&st.pill_pick_btn, &st.pill_pick_badge) {
+            btn.remove_css_class("iris-pick-dot-picked");
+            btn.remove_css_class("iris-pick-dot-rejected");
+            match pick {
                 PickFlag::Picked => {
-                    badge.add_css_class("iris-pick-dot-picked");
-                    badge.set_text("PICK");
-                    badge.set_visible(true);
+                    let label = if status.is_backed_up() {
+                        "PICK ✓"
+                    } else if status.is_pending() {
+                        "PICK ⋯"
+                    } else if status.state == TargetSyncState::Error {
+                        "PICK !"
+                    } else {
+                        "PICK"
+                    };
+                    btn.add_css_class("iris-pick-dot-picked");
+                    badge.set_text(label);
+                    btn.set_tooltip_text(Some("Rimuovi flag Pick (P)"));
+                    btn.set_visible(true);
                 }
                 PickFlag::Rejected => {
-                    badge.add_css_class("iris-pick-dot-rejected");
+                    btn.add_css_class("iris-pick-dot-rejected");
                     badge.set_text("SCARTATA");
-                    badge.set_visible(true);
+                    btn.set_tooltip_text(Some("Rimuovi flag Scartata (X)"));
+                    btn.set_visible(true);
                 }
-                PickFlag::None => badge.set_visible(false),
+                PickFlag::None => {
+                    if status.is_backed_up() {
+                        btn.add_css_class("iris-pick-dot-picked");
+                        badge.set_text("TARGET ✓");
+                        btn.set_tooltip_text(Some("Rimuovi copia da Target (Shift+Canc)"));
+                        btn.set_visible(true);
+                    } else {
+                        btn.set_visible(false);
+                    }
+                }
             }
         }
         let r = po.rating();
@@ -1307,6 +1969,21 @@ impl IrisWindow {
                 btn.add_css_class("iris-star-btn-active");
             } else {
                 btn.remove_css_class("iris-star-btn-active");
+            }
+        }
+    }
+
+    fn on_pill_badge_clicked(&self) {
+        let Some((_, po)) = self.current_photo_object() else {
+            return;
+        };
+        match PickFlag::from_u8(po.pick_flag()) {
+            PickFlag::Picked => self.toggle_pick(PickFlag::Picked),
+            PickFlag::Rejected => self.toggle_pick(PickFlag::Rejected),
+            PickFlag::None => {
+                if po.target_status().is_backed_up() {
+                    self.request_remove_target_copy(po.asset_id() as usize);
+                }
             }
         }
     }
@@ -1346,7 +2023,7 @@ impl IrisWindow {
             badge.set_visible(true);
         }
         if let Some(zp) = &st.zoom_pill {
-            zp.set_visible(!self.is_grid_mode());
+            zp.set_visible(!self.is_grid_mode() && !st.quick_cull_mode);
         }
         if let Some(prev) = &st.prev_btn {
             prev.set_visible(total_filtered > 1);
@@ -1370,7 +2047,7 @@ impl IrisWindow {
     }
 
     fn set_grid_mode(&self, grid: bool) {
-        let (stack, thumb_scale, grid_btn, zoom_pill, grid_view, canvas) = {
+        let (stack, thumb_scale, grid_btn, zoom_pill, grid_view, canvas, quick_cull) = {
             let mut st = self.imp().state.borrow_mut();
             if st.store.n_items() == 0 {
                 return;
@@ -1385,6 +2062,7 @@ impl IrisWindow {
                 st.zoom_pill.clone(),
                 st.grid_view.clone(),
                 st.canvas.clone(),
+                st.quick_cull_mode,
             )
         };
         if let Some(s) = stack {
@@ -1394,7 +2072,7 @@ impl IrisWindow {
             sc.set_visible(grid);
         }
         if let Some(zp) = zoom_pill {
-            zp.set_visible(!grid);
+            zp.set_visible(!grid && !quick_cull);
         }
         if let Some(btn) = grid_btn {
             if btn.is_active() != grid {
@@ -1425,7 +2103,81 @@ impl IrisWindow {
         }
     }
 
-    fn apply_culling_change(&self, mutator: impl FnOnce(CullingMetadata) -> CullingMetadata) {
+    fn apply_culling_change(
+        &self,
+        mutator: impl FnOnce(CullingMetadata) -> CullingMetadata,
+        record_undo: bool,
+    ) -> Option<(PhotoAsset, CullingMetadata, CullingMetadata)> {
+        let (_, po) = self.current_photo_object()?;
+        let asset = po.asset()?;
+        self.apply_culling_to_object(&po, &asset, mutator, record_undo)
+    }
+
+    fn apply_culling_to_object(
+        &self,
+        po: &PhotoObject,
+        asset: &PhotoAsset,
+        mutator: impl FnOnce(CullingMetadata) -> CullingMetadata,
+        record_undo: bool,
+    ) -> Option<(PhotoAsset, CullingMetadata, CullingMetadata)> {
+        let previous = po.culling();
+        let next = mutator(previous);
+        if next == previous {
+            return None;
+        }
+
+        let (filter, target_dir, io_queue_tx) = {
+            let mut st = self.imp().state.borrow_mut();
+            st.user_modified_asset_ids.insert(asset.id);
+            if record_undo {
+                st.undo.push(UndoAction::MetadataChange {
+                    asset_id: asset.id,
+                    previous,
+                });
+            }
+            st.filter_counts
+                .update_for_asset_change(Some(previous), Some(next));
+            let target_dir = resolve_configured_target_dir(
+                st.folder.as_deref(),
+                st.selected_target_dir.as_deref(),
+            );
+            (st.filter.clone(), target_dir, st.io_queue.is_some())
+        };
+
+        po.update_culling(next, None);
+        self.refresh_filter_menu_counts();
+        self.update_pill_culling(po);
+        filter.changed(gtk::FilterChange::Different);
+
+        let updated_asset = po.asset().unwrap_or_else(|| asset.clone());
+        let status = po.target_status();
+        let target_refs_for_sync = if status.is_backed_up() && !status.target_refs.is_empty() {
+            Some(status.target_refs)
+        } else {
+            None
+        };
+
+        if io_queue_tx {
+            let st = self.imp().state.borrow();
+            if let Some(ref q) = st.io_queue {
+                q.enqueue_xmp_write(asset.clone(), next, target_dir, target_refs_for_sync);
+            }
+        }
+
+        Some((updated_asset, previous, next))
+    }
+
+    fn set_rating_toggle(&self, star: u8) {
+        self.apply_culling_change(
+            |mut m| {
+                m.rating = if m.rating == star { 0 } else { star.min(5) };
+                m
+            },
+            true,
+        );
+    }
+
+    fn toggle_pick(&self, target: PickFlag) {
         let Some((_, po)) = self.current_photo_object() else {
             return;
         };
@@ -1434,66 +2186,662 @@ impl IrisWindow {
         };
 
         let previous = po.culling();
-        let next = mutator(previous);
-        if next == previous {
+        let next_pick = if target == PickFlag::None || previous.pick == target {
+            PickFlag::None
+        } else {
+            target
+        };
+
+        if target == PickFlag::Picked && next_pick == PickFlag::Picked {
+            let (target_dir_opt, auto_advance, is_single) = {
+                let st = self.imp().state.borrow();
+                (
+                    resolve_configured_target_dir(
+                        st.folder.as_deref(),
+                        st.selected_target_dir.as_deref(),
+                    ),
+                    st.auto_advance_on_pick,
+                    !self.is_grid_mode(),
+                )
+            };
+
+            let target_status = po.target_status();
+            let Some(dest_dir) = target_dir_opt else {
+                self.apply_culling_to_object(
+                    &po,
+                    &asset,
+                    |mut m| {
+                        m.pick = PickFlag::Picked;
+                        m
+                    },
+                    true,
+                );
+                {
+                    let mut st = self.imp().state.borrow_mut();
+                    st.pending_direct_copy_asset_id = Some(asset.id);
+                    st.pending_direct_copy_auto_advance = auto_advance;
+                }
+                self.show_select_selected_folder_dialog();
+                return;
+            };
+
+            if target_status.state != TargetSyncState::Copied && !target_status.is_pending() {
+                if let Some((updated_asset, prev_meta, new_meta)) = self.apply_culling_to_object(
+                    &po,
+                    &asset,
+                    |mut m| {
+                        m.pick = PickFlag::Picked;
+                        m
+                    },
+                    false,
+                ) {
+                    self.enqueue_direct_copy_to_target(
+                        &po,
+                        &updated_asset,
+                        dest_dir,
+                        prev_meta,
+                        new_meta,
+                        true,
+                    );
+                }
+            } else {
+                self.apply_culling_to_object(
+                    &po,
+                    &asset,
+                    |mut m| {
+                        m.pick = PickFlag::Picked;
+                        m
+                    },
+                    true,
+                );
+            }
+
+            if auto_advance && is_single {
+                self.step_asset(1);
+            }
             return;
+        }
+
+        if target == PickFlag::Picked
+            && next_pick == PickFlag::None
+            && po.target_status().is_pending()
+        {
+            self.cancel_pending_copy_for(&po, asset.id);
+        }
+
+        self.apply_culling_to_object(
+            &po,
+            &asset,
+            |mut m| {
+                m.pick = next_pick;
+                m
+            },
+            true,
+        );
+    }
+
+    fn clear_pick_flag(&self) {
+        let Some((_, po)) = self.current_photo_object() else {
+            return;
+        };
+        let Some(asset) = po.asset() else {
+            return;
+        };
+        if po.culling().pick == PickFlag::None {
+            return;
+        }
+        if po.target_status().is_pending() {
+            self.cancel_pending_copy_for(&po, asset.id);
+        }
+        self.apply_culling_to_object(
+            &po,
+            &asset,
+            |mut m| {
+                m.pick = PickFlag::None;
+                m
+            },
+            true,
+        );
+    }
+
+    fn cancel_pending_copy_for(&self, po: &PhotoObject, asset_id: usize) {
+        {
+            let st = self.imp().state.borrow();
+            if let Some(ref q) = st.io_queue {
+                let _ = q.cancel_pending_or_running_copy(asset_id);
+            }
+        }
+        po.set_target_status(TargetAssetStatus::default());
+        self.update_pill_culling(po);
+        self.refresh_batch_dest_ui();
+    }
+
+    fn enqueue_direct_copy_to_target(
+        &self,
+        po: &PhotoObject,
+        asset: &PhotoAsset,
+        dest_dir: PathBuf,
+        previous_meta: CullingMetadata,
+        updated_meta: CullingMetadata,
+        record_combined_undo: bool,
+    ) {
+        po.set_target_status(TargetAssetStatus {
+            state: TargetSyncState::Queued,
+            target_refs: Vec::new(),
+            error_message: None,
+        });
+        self.update_pill_culling(po);
+
+        let include_jpg = self.imp().state.borrow().copy_include_jpg;
+        let st = self.imp().state.borrow();
+        if let Some(ref q) = st.io_queue {
+            q.enqueue_copy(
+                asset.clone(),
+                include_jpg,
+                previous_meta,
+                updated_meta,
+                record_combined_undo,
+                dest_dir,
+            );
+        }
+    }
+
+    fn request_remove_target_copy(&self, asset_id: usize) {
+        let Some(idx) = self.find_store_index(asset_id) else {
+            return;
+        };
+        let po = {
+            let st = self.imp().state.borrow();
+            st.store
+                .item(idx)
+                .and_then(|o| o.downcast::<PhotoObject>().ok())
+        };
+        let Some(po) = po else {
+            return;
+        };
+        let Some(asset) = po.asset() else {
+            return;
+        };
+        let status = po.target_status();
+        if !status.is_backed_up() || status.target_refs.is_empty() {
+            self.show_toast("Nessuna copia verificata trovata in Target");
+            return;
+        }
+
+        let refs = status.target_refs.clone();
+        let file_bullets: String = refs
+            .iter()
+            .map(|r| format!("• {}", r.name))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = format!(
+            "Verranno rimossi dalla cartella Target i seguenti file di {}:\n\n{}\n\nI file originali nella cartella sorgente resteranno intatti.",
+            asset.stem, file_bullets
+        );
+
+        let dialog = adw::AlertDialog::builder()
+            .heading("Rimuovere la copia da Target?")
+            .body(&body)
+            .build();
+        dialog.add_response("cancel", "Annulla");
+        dialog.add_response("remove", "Rimuovi copia");
+        dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+
+        let win_weak = self.downgrade();
+        let stem = asset.stem.clone();
+        dialog.connect_response(None, move |_, resp| {
+            if resp == "remove" {
+                if let Some(win) = win_weak.upgrade() {
+                    win.confirm_remove_target_copy(asset_id, &stem, refs.clone());
+                }
+            }
+        });
+        dialog.present(Some(self));
+    }
+
+    fn confirm_remove_target_copy(&self, asset_id: usize, stem: &str, refs: Vec<TargetFileRef>) {
+        if refs.is_empty() {
+            return;
+        }
+        if let Some(idx) = self.find_store_index(asset_id) {
+            let po = self
+                .imp()
+                .state
+                .borrow()
+                .store
+                .item(idx)
+                .and_then(|o| o.downcast::<PhotoObject>().ok());
+            if let Some(po) = po {
+                po.set_target_status(TargetAssetStatus::default());
+                if self
+                    .current_photo_object()
+                    .is_some_and(|(_, cur)| cur.asset_id() as usize == asset_id)
+                {
+                    self.update_pill_culling(&po);
+                }
+            }
         }
 
         {
             let mut st = self.imp().state.borrow_mut();
-            st.undo.push(UndoAction::MetadataChange {
-                asset_id: asset.id,
-                previous,
+            st.undo.push(UndoAction::RemovedFromTarget {
+                asset_id,
+                stem: stem.to_string(),
+                removed_refs: refs.clone(),
             });
+            if let Some(ref q) = st.io_queue {
+                q.enqueue_remove_from_target(refs);
+            }
         }
 
-        po.update_culling(next, None);
-        self.update_pill_culling(&po);
-        let filter = self.imp().state.borrow().filter.clone();
-        filter.changed(gtk::FilterChange::Different);
-
-        self.persist_xmp_async(po, asset, next);
+        self.refresh_batch_dest_ui();
+        self.show_undo_toast(&format!("Rimossa copia da Target ({stem})"));
     }
 
-    fn persist_xmp_async(&self, po: PhotoObject, asset: PhotoAsset, meta: CullingMetadata) {
-        let (tx, rx) = async_channel::bounded::<IrisResult<PathBuf>>(1);
-        rayon::spawn(move || {
-            let res = write_xmp_atomic(&asset, meta);
-            let _ = tx.send_blocking(res);
+    fn retry_failed_target_copies(&self) {
+        let (dest_dir_opt, failed_assets) = {
+            let st = self.imp().state.borrow();
+            let dest = resolve_configured_target_dir(
+                st.folder.as_deref(),
+                st.selected_target_dir.as_deref(),
+            );
+            let mut list = Vec::new();
+            for i in 0..st.store.n_items() {
+                if let Some(po) = st
+                    .store
+                    .item(i)
+                    .and_then(|o| o.downcast::<PhotoObject>().ok())
+                {
+                    if po.target_status().state == TargetSyncState::Error {
+                        if let Some(asset) = po.asset() {
+                            list.push((po, asset));
+                        }
+                    }
+                }
+            }
+            (dest, list)
+        };
+
+        let Some(dest_dir) = dest_dir_opt else {
+            self.show_select_selected_folder_dialog();
+            return;
+        };
+        if failed_assets.is_empty() {
+            return;
+        }
+
+        for (po, asset) in failed_assets {
+            let meta = po.culling();
+            self.enqueue_direct_copy_to_target(&po, &asset, dest_dir.clone(), meta, meta, false);
+        }
+        self.refresh_batch_dest_ui();
+    }
+
+    fn refresh_target_backup_statuses(&self) {
+        let (dest_dir_opt, assets, scan_epoch, store) = {
+            let mut st = self.imp().state.borrow_mut();
+            st.target_scan_epoch = st.target_scan_epoch.wrapping_add(1);
+            let dest = resolve_configured_target_dir(
+                st.folder.as_deref(),
+                st.selected_target_dir.as_deref(),
+            );
+            let mut assets = Vec::new();
+            for i in 0..st.store.n_items() {
+                if let Some(po) = st
+                    .store
+                    .item(i)
+                    .and_then(|o| o.downcast::<PhotoObject>().ok())
+                {
+                    if let Some(a) = po.asset() {
+                        assets.push(a);
+                    }
+                }
+            }
+            (dest, assets, st.target_scan_epoch, st.store.clone())
+        };
+
+        if assets.is_empty() || dest_dir_opt.is_none() {
+            for i in 0..store.n_items() {
+                if let Some(po) = store.item(i).and_then(|o| o.downcast::<PhotoObject>().ok()) {
+                    if !po.target_status().is_pending() {
+                        po.set_target_status(TargetAssetStatus::default());
+                    }
+                }
+            }
+            if let Some((_, cur)) = self.current_photo_object() {
+                self.update_pill_culling(&cur);
+            }
+            self.refresh_batch_dest_ui();
+            return;
+        }
+
+        let Some(dest_dir) = dest_dir_opt else {
+            return;
+        };
+
+        let (tx, rx) =
+            async_channel::bounded::<std::collections::HashMap<usize, TargetAssetStatus>>(1);
+        std::thread::spawn(move || {
+            let entries = list_target_entries(&dest_dir);
+            let matched = match_assets_against_target(&assets, &entries);
+            let _ = tx.send_blocking(matched);
         });
 
         let win_weak = self.downgrade();
         glib::spawn_future_local(async move {
-            match rx.recv().await {
-                Ok(Ok(xmp_path)) => {
-                    po.update_culling(meta, Some(xmp_path));
-                }
-                Ok(Err(e)) => {
-                    if let Some(win) = win_weak.upgrade() {
-                        win.show_toast(&format!("Errore scrittura .xmp: {e}"));
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            let Ok(matched) = rx.recv().await else {
+                return;
+            };
+            let (current_epoch, store) = {
+                let st = win.imp().state.borrow();
+                (st.target_scan_epoch, st.store.clone())
+            };
+            if current_epoch != scan_epoch {
+                return;
+            }
+            for i in 0..store.n_items() {
+                if let Some(po) = store.item(i).and_then(|o| o.downcast::<PhotoObject>().ok()) {
+                    if po.target_status().is_pending() {
+                        continue;
+                    }
+                    let id = po.asset_id() as usize;
+                    if let Some(status) = matched.get(&id) {
+                        po.set_target_status(status.clone());
+                    } else {
+                        po.set_target_status(TargetAssetStatus::default());
                     }
                 }
-                Err(_) => {}
             }
+            if let Some((_, cur)) = win.current_photo_object() {
+                win.update_pill_culling(&cur);
+            }
+            win.refresh_batch_dest_ui();
         });
     }
 
-    fn set_rating_toggle(&self, star: u8) {
-        self.apply_culling_change(|mut m| {
-            m.rating = if m.rating == star { 0 } else { star.min(5) };
-            m
-        });
-    }
+    fn on_sync_queue_event(&self, event: SyncQueueEvent) {
+        match event {
+            SyncQueueEvent::PendingCopyCountChanged(count) => {
+                let (pill, spin, lbl) = {
+                    let mut st = self.imp().state.borrow_mut();
+                    st.target_queue_pending_count = count;
+                    (
+                        st.queue_pill.clone(),
+                        st.queue_spinner.clone(),
+                        st.queue_label.clone(),
+                    )
+                };
+                if let (Some(p), Some(s), Some(l)) = (pill, spin, lbl) {
+                    if count > 0 {
+                        l.set_text(&format!("Coda: {count}"));
+                        p.set_visible(true);
+                        s.start();
+                    } else {
+                        s.stop();
+                        p.set_visible(false);
+                    }
+                }
+            }
+            SyncQueueEvent::SourceXmpWritten { asset_id, xmp_path } => {
+                if let Some(idx) = self.find_store_index(asset_id) {
+                    let po = self
+                        .imp()
+                        .state
+                        .borrow()
+                        .store
+                        .item(idx)
+                        .and_then(|o| o.downcast::<PhotoObject>().ok());
+                    if let Some(po) = po {
+                        let meta = po.culling();
+                        po.update_culling(meta, Some(xmp_path));
+                    }
+                }
+            }
+            SyncQueueEvent::SourceXmpFailed { error, .. } => {
+                self.show_toast(&format!("Errore scrittura .xmp: {error}"));
+            }
+            SyncQueueEvent::TargetXmpSynced { asset_id, xmp_ref } => {
+                if let Some(idx) = self.find_store_index(asset_id) {
+                    let po = self
+                        .imp()
+                        .state
+                        .borrow()
+                        .store
+                        .item(idx)
+                        .and_then(|o| o.downcast::<PhotoObject>().ok());
+                    if let Some(po) = po {
+                        let mut status = po.target_status();
+                        if status.is_backed_up() {
+                            status
+                                .target_refs
+                                .retain(|r| !r.name.to_ascii_lowercase().ends_with(".xmp"));
+                            status.target_refs.push(xmp_ref);
+                            po.set_target_status(status);
+                        }
+                    }
+                }
+            }
+            SyncQueueEvent::CopyStarted { asset_id } => {
+                if let Some(idx) = self.find_store_index(asset_id) {
+                    let po = self
+                        .imp()
+                        .state
+                        .borrow()
+                        .store
+                        .item(idx)
+                        .and_then(|o| o.downcast::<PhotoObject>().ok());
+                    if let Some(po) = po {
+                        po.set_target_status(TargetAssetStatus {
+                            state: TargetSyncState::Copying,
+                            target_refs: Vec::new(),
+                            error_message: None,
+                        });
+                        if self
+                            .current_photo_object()
+                            .is_some_and(|(_, cur)| cur.asset_id() as usize == asset_id)
+                        {
+                            self.update_pill_culling(&po);
+                        }
+                    }
+                }
+            }
+            SyncQueueEvent::CopySucceeded {
+                asset_id,
+                stem,
+                previous_meta,
+                updated_meta,
+                record_combined_undo,
+                target_refs,
+            } => {
+                if let Some(idx) = self.find_store_index(asset_id) {
+                    let po = self
+                        .imp()
+                        .state
+                        .borrow()
+                        .store
+                        .item(idx)
+                        .and_then(|o| o.downcast::<PhotoObject>().ok());
+                    if let Some(po) = po {
+                        po.set_target_status(TargetAssetStatus {
+                            state: TargetSyncState::Copied,
+                            target_refs: target_refs.clone(),
+                            error_message: None,
+                        });
+                        if self
+                            .current_photo_object()
+                            .is_some_and(|(_, cur)| cur.asset_id() as usize == asset_id)
+                        {
+                            self.update_pill_culling(&po);
+                        }
+                    }
+                }
 
-    fn toggle_pick(&self, target: PickFlag) {
-        self.apply_culling_change(|mut m| {
-            m.pick = if m.pick == target {
-                PickFlag::None
-            } else {
-                target
-            };
-            m
-        });
+                {
+                    let mut st = self.imp().state.borrow_mut();
+                    if record_combined_undo {
+                        st.undo.push(UndoAction::DirectPickAndCopy {
+                            asset_id,
+                            stem,
+                            previous: previous_meta,
+                            updated: updated_meta,
+                            copied_refs: target_refs,
+                        });
+                    } else {
+                        let created_paths = target_refs.into_iter().map(|r| r.path).collect();
+                        st.undo.push(UndoAction::CopiedToSelected {
+                            asset_ids: vec![asset_id],
+                            created_paths,
+                        });
+                    }
+                }
+                self.refresh_batch_dest_ui();
+            }
+            SyncQueueEvent::CopyFailed {
+                asset_id,
+                stem,
+                error,
+            } => {
+                if let Some(idx) = self.find_store_index(asset_id) {
+                    let po = self
+                        .imp()
+                        .state
+                        .borrow()
+                        .store
+                        .item(idx)
+                        .and_then(|o| o.downcast::<PhotoObject>().ok());
+                    if let Some(po) = po {
+                        po.set_target_status(TargetAssetStatus {
+                            state: TargetSyncState::Error,
+                            target_refs: Vec::new(),
+                            error_message: Some(error.clone()),
+                        });
+                        if self
+                            .current_photo_object()
+                            .is_some_and(|(_, cur)| cur.asset_id() as usize == asset_id)
+                        {
+                            self.update_pill_culling(&po);
+                        }
+                    }
+                }
+                self.refresh_batch_dest_ui();
+                self.show_retry_toast(&format!("Errore copia {stem}: {error}"));
+            }
+            SyncQueueEvent::RemoveTargetFinished { result } => {
+                if let Err(e) = result {
+                    self.show_toast(&format!("Impossibile rimuovere copia da Target: {e}"));
+                }
+            }
+            SyncQueueEvent::TrashFinished {
+                index,
+                asset,
+                result,
+            } => match result {
+                Ok(rec) => {
+                    self.imp()
+                        .state
+                        .borrow_mut()
+                        .undo
+                        .push(UndoAction::Trashed {
+                            index,
+                            asset: asset.clone(),
+                            trashed_paths: rec.trashed_paths,
+                        });
+                    self.show_undo_toast(&format!("{} spostato nel Cestino", asset.stem));
+                }
+                Err(e) => {
+                    let (store, filter) = {
+                        let mut st = self.imp().state.borrow_mut();
+                        st.filter_counts
+                            .update_for_asset_change(None, Some(asset.culling));
+                        (st.store.clone(), st.filter.clone())
+                    };
+                    let pos = (index as u32).min(store.n_items());
+                    store.insert(pos, &PhotoObject::from_asset(&asset));
+                    self.refresh_filter_menu_counts();
+                    filter.changed(gtk::FilterChange::Different);
+                    self.display_selected_asset();
+                    self.show_toast(&format!("Cestinamento fallito: {e}"));
+                }
+            },
+            SyncQueueEvent::UndoFileOpFinished { action, result } => match action {
+                UndoAction::DirectPickAndCopy { stem, .. } => match result {
+                    Ok(()) => {
+                        self.refresh_batch_dest_ui();
+                        self.show_toast(&format!("Annullata selezione e copia Target: {stem}"));
+                    }
+                    Err(e) => self.show_toast(&format!("Errore annullamento copia Target: {e}")),
+                },
+                UndoAction::Trashed { index, asset, .. } => match result {
+                    Ok(()) => {
+                        let (store, filter) = {
+                            let mut st = self.imp().state.borrow_mut();
+                            st.filter_counts
+                                .update_for_asset_change(None, Some(asset.culling));
+                            (st.store.clone(), st.filter.clone())
+                        };
+                        let pos = (index as u32).min(store.n_items());
+                        store.insert(pos, &PhotoObject::from_asset(&asset));
+                        self.refresh_filter_menu_counts();
+                        filter.changed(gtk::FilterChange::Different);
+                        self.display_selected_asset();
+                        self.refresh_target_backup_statuses();
+                        self.show_toast(&format!("{} ripristinato dal Cestino.", asset.stem));
+                    }
+                    Err(e) => self.show_toast(&format!("Ripristino fallito: {e}")),
+                },
+                UndoAction::CopiedToSelected { asset_ids, .. } => match result {
+                    Ok(()) => {
+                        for id in asset_ids {
+                            if let Some(idx) = self.find_store_index(id) {
+                                let po = self
+                                    .imp()
+                                    .state
+                                    .borrow()
+                                    .store
+                                    .item(idx)
+                                    .and_then(|o| o.downcast::<PhotoObject>().ok());
+                                if let Some(po) = po {
+                                    po.set_target_status(TargetAssetStatus::default());
+                                }
+                            }
+                        }
+                        if let Some((_, cur)) = self.current_photo_object() {
+                            self.update_pill_culling(&cur);
+                        }
+                        self.refresh_batch_dest_ui();
+                        self.show_toast("Copia in Selezionate/ annullata.");
+                    }
+                    Err(e) => self.show_toast(&format!("Undo fallito: {e}")),
+                },
+                UndoAction::MovedToSelected { entries, .. } => match result {
+                    Ok(()) => {
+                        let (store, filter) = {
+                            let mut st = self.imp().state.borrow_mut();
+                            for (_, asset) in &entries {
+                                st.filter_counts
+                                    .update_for_asset_change(None, Some(asset.culling));
+                            }
+                            (st.store.clone(), st.filter.clone())
+                        };
+                        for (idx, asset) in entries {
+                            let pos = (idx as u32).min(store.n_items());
+                            store.insert(pos, &PhotoObject::from_asset(&asset));
+                        }
+                        self.refresh_filter_menu_counts();
+                        filter.changed(gtk::FilterChange::Different);
+                        self.display_selected_asset();
+                        self.show_toast("Spostamento in Selezionate/ annullato.");
+                    }
+                    Err(e) => self.show_toast(&format!("Undo fallito: {e}")),
+                },
+                UndoAction::MetadataChange { .. } | UndoAction::RemovedFromTarget { .. } => {}
+            },
+        }
     }
 
     fn trash_current_asset(&self) {
@@ -1504,14 +2852,22 @@ impl IrisWindow {
             return;
         };
 
-        let store_idx = self.find_store_index(asset.id);
-        let Some(store_idx) = store_idx else {
+        let Some(store_idx) = self.find_store_index(asset.id) else {
             return;
         };
 
+        if po.target_status().is_pending() {
+            po.set_target_status(TargetAssetStatus::default());
+        }
+
         // Remove immediately from ListStore for instant UI response
         let (store, filter_model, selection) = {
-            let st = self.imp().state.borrow();
+            let mut st = self.imp().state.borrow_mut();
+            st.filter_counts
+                .update_for_asset_change(Some(po.culling()), None);
+            if let Some(ref q) = st.io_queue {
+                q.enqueue_trash(store_idx as usize, asset);
+            }
             (
                 st.store.clone(),
                 st.filter_model.clone(),
@@ -1519,6 +2875,8 @@ impl IrisWindow {
             )
         };
         store.remove(store_idx);
+        self.refresh_filter_menu_counts();
+
         let new_count = filter_model.n_items();
         if new_count > 0 {
             let target = pos.min(new_count - 1);
@@ -1530,37 +2888,6 @@ impl IrisWindow {
         } else {
             self.display_selected_asset();
         }
-
-        let (tx, rx) = async_channel::bounded(1);
-        let asset_clone = asset.clone();
-        std::thread::spawn(move || {
-            let res = trash_asset(&asset_clone);
-            let _ = tx.send_blocking(res);
-        });
-
-        let win_weak = self.downgrade();
-        glib::spawn_future_local(async move {
-            let Some(win) = win_weak.upgrade() else {
-                return;
-            };
-            match rx.recv().await {
-                Ok(Ok(rec)) => {
-                    win.imp().state.borrow_mut().undo.push(UndoAction::Trashed {
-                        index: store_idx as usize,
-                        asset: asset.clone(),
-                        trashed_paths: rec.trashed_paths,
-                    });
-                    win.show_undo_toast(&format!("{} spostato nel Cestino", asset.stem));
-                }
-                Ok(Err(e)) => {
-                    // Restore in store on failure
-                    let store = win.imp().state.borrow().store.clone();
-                    store.insert(store_idx, &PhotoObject::from_asset(&asset));
-                    win.show_toast(&format!("Cestinamento fallito: {e}"));
-                }
-                Err(_) => {}
-            }
-        });
     }
 
     fn transfer_current_to_selected(&self, move_files: bool) {
@@ -1659,23 +2986,56 @@ impl IrisWindow {
                             store.remove(*idx as u32);
                         }
                         moved_entries.reverse();
-                        win.imp()
-                            .state
-                            .borrow_mut()
-                            .undo
-                            .push(UndoAction::MovedToSelected {
+                        {
+                            let mut st = win.imp().state.borrow_mut();
+                            for (_, asset) in &moved_entries {
+                                st.filter_counts
+                                    .update_for_asset_change(Some(asset.culling), None);
+                            }
+                            st.undo.push(UndoAction::MovedToSelected {
                                 entries: moved_entries,
                                 moved_pairs: report.file_pairs,
                             });
+                        }
+                        win.refresh_filter_menu_counts();
                         win.display_selected_asset();
-                    } else if !move_files && !report.file_pairs.is_empty() {
-                        let created_paths =
-                            report.file_pairs.into_iter().map(|(_, dst)| dst).collect();
-                        win.imp()
-                            .state
-                            .borrow_mut()
-                            .undo
-                            .push(UndoAction::CopiedToSelected { created_paths });
+                    } else if !move_files && !report.asset_target_refs.is_empty() {
+                        let mut asset_ids = Vec::with_capacity(report.asset_target_refs.len());
+                        for (id, refs) in report.asset_target_refs {
+                            asset_ids.push(id);
+                            if let Some(idx) = win.find_store_index(id) {
+                                let po = win
+                                    .imp()
+                                    .state
+                                    .borrow()
+                                    .store
+                                    .item(idx)
+                                    .and_then(|o| o.downcast::<PhotoObject>().ok());
+                                if let Some(po) = po {
+                                    po.set_target_status(TargetAssetStatus {
+                                        state: TargetSyncState::Copied,
+                                        target_refs: refs,
+                                        error_message: None,
+                                    });
+                                }
+                            }
+                        }
+                        if let Some((_, cur)) = win.current_photo_object() {
+                            win.update_pill_culling(&cur);
+                        }
+                        if !report.file_pairs.is_empty() {
+                            let created_paths =
+                                report.file_pairs.into_iter().map(|(_, dst)| dst).collect();
+                            win.imp()
+                                .state
+                                .borrow_mut()
+                                .undo
+                                .push(UndoAction::CopiedToSelected {
+                                    asset_ids,
+                                    created_paths,
+                                });
+                        }
+                        win.refresh_batch_dest_ui();
                     }
 
                     let verb = if move_files { "Spostate" } else { "Copiate" };
@@ -1702,99 +3062,105 @@ impl IrisWindow {
         match action {
             UndoAction::MetadataChange { asset_id, previous } => {
                 if let Some(idx) = self.find_store_index(asset_id) {
-                    let (store, filter) = {
-                        let st = self.imp().state.borrow();
-                        (st.store.clone(), st.filter.clone())
-                    };
+                    let store = self.imp().state.borrow().store.clone();
                     if let Some(po) = store
                         .item(idx)
                         .and_then(|o| o.downcast::<PhotoObject>().ok())
                     {
                         if let Some(asset) = po.asset() {
-                            po.update_culling(previous, None);
-                            self.update_pill_culling(&po);
-                            filter.changed(gtk::FilterChange::Different);
-                            self.persist_xmp_async(po, asset, previous);
+                            self.apply_culling_to_object(&po, &asset, |_| previous, false);
                             self.show_toast("Modifica metadati annullata.");
                         }
                     }
                 }
             }
-            UndoAction::Trashed {
-                index,
-                asset,
-                trashed_paths,
+            UndoAction::DirectPickAndCopy {
+                asset_id,
+                stem,
+                previous,
+                copied_refs,
+                ..
             } => {
-                let (tx, rx) = async_channel::bounded(1);
-                std::thread::spawn(move || {
-                    let _ = tx.send_blocking(restore_from_trash(&trashed_paths));
-                });
-                let win_weak = self.downgrade();
-                glib::spawn_future_local(async move {
-                    let Some(win) = win_weak.upgrade() else {
+                if let Some(idx) = self.find_store_index(asset_id) {
+                    let po = self
+                        .imp()
+                        .state
+                        .borrow()
+                        .store
+                        .item(idx)
+                        .and_then(|o| o.downcast::<PhotoObject>().ok());
+                    if let Some(po) = po {
+                        if let Some(asset) = po.asset() {
+                            self.apply_culling_to_object(&po, &asset, |_| previous, false);
+                        }
+                        self.cancel_pending_copy_for(&po, asset_id);
+                    }
+                }
+                if !copied_refs.is_empty() {
+                    let st = self.imp().state.borrow();
+                    if let Some(ref q) = st.io_queue {
+                        q.enqueue_undo_file_op(UndoAction::DirectPickAndCopy {
+                            asset_id,
+                            stem,
+                            previous,
+                            updated: previous,
+                            copied_refs,
+                        });
+                    }
+                } else {
+                    self.show_toast(&format!("Annullata selezione Target: {stem}"));
+                }
+            }
+            UndoAction::RemovedFromTarget { asset_id, stem, .. } => {
+                let (dest_dir_opt, po_opt) = {
+                    let st = self.imp().state.borrow();
+                    let dest = resolve_configured_target_dir(
+                        st.folder.as_deref(),
+                        st.selected_target_dir.as_deref(),
+                    );
+                    let po = self
+                        .find_store_index_in_store(&st.store, asset_id)
+                        .and_then(|idx| {
+                            st.store
+                                .item(idx)
+                                .and_then(|o| o.downcast::<PhotoObject>().ok())
+                        });
+                    (dest, po)
+                };
+                if let (Some(dest_dir), Some(po)) = (dest_dir_opt, po_opt) {
+                    if let Some(asset) = po.asset() {
+                        let meta = po.culling();
+                        self.enqueue_direct_copy_to_target(
+                            &po, &asset, dest_dir, meta, meta, false,
+                        );
+                        self.show_toast(&format!("Ripristino copia in Target: {stem}"));
                         return;
-                    };
-                    match rx.recv().await {
-                        Ok(Ok(())) => {
-                            let store = win.imp().state.borrow().store.clone();
-                            let pos = (index as u32).min(store.n_items());
-                            store.insert(pos, &PhotoObject::from_asset(&asset));
-                            win.display_selected_asset();
-                            win.show_toast(&format!("{} ripristinato dal Cestino.", asset.stem));
-                        }
-                        Ok(Err(e)) => win.show_toast(&format!("Ripristino fallito: {e}")),
-                        Err(_) => {}
                     }
-                });
+                }
+                self.show_toast(
+                    "Impossibile ripristinare la copia: sorgente o Target non disponibile",
+                );
             }
-            UndoAction::CopiedToSelected { created_paths } => {
-                let pairs: Vec<(PathBuf, PathBuf)> = created_paths
-                    .into_iter()
-                    .map(|p| (PathBuf::new(), p))
-                    .collect();
-                let (tx, rx) = async_channel::bounded(1);
-                std::thread::spawn(move || {
-                    let _ = tx.send_blocking(undo_selected_transfer(&pairs, false));
-                });
-                let win_weak = self.downgrade();
-                glib::spawn_future_local(async move {
-                    if let Some(win) = win_weak.upgrade() {
-                        match rx.recv().await {
-                            Ok(Ok(())) => win.show_toast("Copia in Selezionate/ annullata."),
-                            Ok(Err(e)) => win.show_toast(&format!("Undo fallito: {e}")),
-                            Err(_) => {}
-                        }
-                    }
-                });
-            }
-            UndoAction::MovedToSelected {
-                entries,
-                moved_pairs,
-            } => {
-                let (tx, rx) = async_channel::bounded(1);
-                std::thread::spawn(move || {
-                    let _ = tx.send_blocking(undo_selected_transfer(&moved_pairs, true));
-                });
-                let win_weak = self.downgrade();
-                glib::spawn_future_local(async move {
-                    if let Some(win) = win_weak.upgrade() {
-                        match rx.recv().await {
-                            Ok(Ok(())) => {
-                                let store = win.imp().state.borrow().store.clone();
-                                for (idx, asset) in entries {
-                                    let pos = (idx as u32).min(store.n_items());
-                                    store.insert(pos, &PhotoObject::from_asset(&asset));
-                                }
-                                win.display_selected_asset();
-                                win.show_toast("Spostamento in Selezionate/ annullato.");
-                            }
-                            Ok(Err(e)) => win.show_toast(&format!("Undo fallito: {e}")),
-                            Err(_) => {}
-                        }
-                    }
-                });
+            UndoAction::Trashed { .. }
+            | UndoAction::CopiedToSelected { .. }
+            | UndoAction::MovedToSelected { .. } => {
+                let st = self.imp().state.borrow();
+                if let Some(ref q) = st.io_queue {
+                    q.enqueue_undo_file_op(action);
+                }
             }
         }
+    }
+
+    fn find_store_index_in_store(&self, store: &gio::ListStore, asset_id: usize) -> Option<u32> {
+        for i in 0..store.n_items() {
+            if let Some(po) = store.item(i).and_then(|o| o.downcast::<PhotoObject>().ok()) {
+                if po.asset_id() as usize == asset_id {
+                    return Some(i);
+                }
+            }
+        }
+        None
     }
 
     fn find_store_index(&self, asset_id: usize) -> Option<u32> {
@@ -1867,7 +3233,7 @@ impl IrisWindow {
         let mut st = self.imp().state.borrow_mut();
         st.pill_enabled = enabled;
         if let Some(pb) = &st.pill_box {
-            pb.set_visible(enabled && st.filter_model.n_items() > 0);
+            pb.set_visible(enabled && !st.quick_cull_mode && st.filter_model.n_items() > 0);
         }
     }
 
@@ -2192,6 +3558,18 @@ impl IrisWindow {
                         win.transfer_current_to_selected(true);
                         return glib::Propagation::Stop;
                     }
+                    gdk::Key::A => {
+                        win.toggle_auto_advance_on_pick();
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::Delete | gdk::Key::KP_Delete => {
+                        if let Some((_, po)) = win.current_photo_object() {
+                            if po.target_status().is_backed_up() {
+                                win.request_remove_target_copy(po.asset_id() as usize);
+                            }
+                        }
+                        return glib::Propagation::Stop;
+                    }
                     _ => {}
                 }
             }
@@ -2240,17 +3618,21 @@ impl IrisWindow {
                     glib::Propagation::Stop
                 }
                 gdk::Key::u | gdk::Key::U => {
-                    win.apply_culling_change(|mut m| {
-                        m.pick = PickFlag::None;
-                        m
-                    });
+                    win.clear_pick_flag();
+                    glib::Propagation::Stop
+                }
+                gdk::Key::q | gdk::Key::Q => {
+                    win.toggle_quick_cull_mode();
                     glib::Propagation::Stop
                 }
                 gdk::Key::_0 | gdk::Key::KP_0 => {
-                    win.apply_culling_change(|mut m| {
-                        m.rating = 0;
-                        m
-                    });
+                    win.apply_culling_change(
+                        |mut m| {
+                            m.rating = 0;
+                            m
+                        },
+                        true,
+                    );
                     glib::Propagation::Stop
                 }
                 gdk::Key::_1 | gdk::Key::KP_1 => {
@@ -2388,14 +3770,14 @@ impl IrisWindow {
 
     fn show_select_selected_folder_dialog(&self) {
         let mut builder = gtk::FileDialog::builder()
-            .title("Seleziona cartella SELEZIONATE")
+            .title("Seleziona cartella Target")
             .modal(true);
 
         let initial_dir = {
             let st = self.imp().state.borrow();
             st.selected_target_dir
                 .as_ref()
-                .filter(|p| p.is_dir())
+                .filter(|p| !is_local_selected_sentinel(Some(p.as_path())) && p.is_dir())
                 .cloned()
                 .or_else(|| st.folder.as_ref().filter(|p| p.is_dir()).cloned())
         };
@@ -2412,20 +3794,13 @@ impl IrisWindow {
             match res {
                 Ok(file) => {
                     if let Some(path) = file.path() {
-                        win.imp().state.borrow_mut().selected_target_dir = Some(path.clone());
-                        let mut cfg = AppConfig::load_or_default();
-                        cfg.selected_target_dir = Some(path.clone());
-                        if let Err(e) = cfg.save() {
-                            win.show_toast(&format!(
-                                "Impossibile salvare la cartella SELEZIONATE: {e}"
-                            ));
-                        } else {
-                            win.refresh_batch_dest_ui();
-                            win.show_toast(&format!("Cartella SELEZIONATE: {}", path.display()));
-                        }
+                        win.on_target_folder_picked(path);
+                    } else {
+                        win.on_target_folder_pick_cancelled();
                     }
                 }
                 Err(err) => {
+                    win.on_target_folder_pick_cancelled();
                     if !err.matches(gtk::DialogError::Dismissed) {
                         win.show_toast(&format!("Impossibile selezionare la cartella: {err}"));
                     }
@@ -2434,15 +3809,236 @@ impl IrisWindow {
         });
     }
 
+    fn on_target_folder_picked(&self, path: PathBuf) {
+        let (pending_id, should_advance, store, is_single) = {
+            let mut st = self.imp().state.borrow_mut();
+            st.selected_target_dir = Some(path.clone());
+            let pid = st.pending_direct_copy_asset_id.take();
+            let adv = st.pending_direct_copy_auto_advance;
+            st.pending_direct_copy_auto_advance = false;
+            (pid, adv, st.store.clone(), !self.is_grid_mode())
+        };
+
+        let mut cfg = AppConfig::load_or_default();
+        cfg.selected_target_dir = Some(path.clone());
+        if let Err(e) = cfg.save() {
+            self.show_toast(&format!("Impossibile salvare la cartella Target: {e}"));
+        }
+
+        self.refresh_batch_dest_ui();
+        self.refresh_target_backup_statuses();
+
+        if let Some(asset_id) = pending_id {
+            if let Some(idx) = self.find_store_index_in_store(&store, asset_id) {
+                if let Some(po) = store
+                    .item(idx)
+                    .and_then(|o| o.downcast::<PhotoObject>().ok())
+                {
+                    if let Some(asset) = po.asset() {
+                        let mut prev = asset.culling;
+                        prev.pick = PickFlag::None;
+                        self.enqueue_direct_copy_to_target(
+                            &po,
+                            &asset,
+                            path,
+                            prev,
+                            asset.culling,
+                            true,
+                        );
+                        if should_advance
+                            && is_single
+                            && self
+                                .current_photo_object()
+                                .is_some_and(|(_, cur)| cur.asset_id() as usize == asset_id)
+                        {
+                            self.step_asset(1);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
+        let (display, _) = self.target_display_name();
+        self.show_toast(&format!("Cartella Target: {display}"));
+    }
+
+    fn on_target_folder_pick_cancelled(&self) {
+        let had_pending = {
+            let mut st = self.imp().state.borrow_mut();
+            let was = st.pending_direct_copy_asset_id.take().is_some();
+            st.pending_direct_copy_auto_advance = false;
+            was
+        };
+        if had_pending {
+            self.show_toast("Seleziona una cartella Target per copiare automaticamente la foto");
+        }
+    }
+
+    fn use_local_selected_folder(&self) {
+        let sentinel = PathBuf::from(LOCAL_SELEZIONATE_SENTINEL);
+        self.imp().state.borrow_mut().selected_target_dir = Some(sentinel.clone());
+        let mut cfg = AppConfig::load_or_default();
+        cfg.selected_target_dir = Some(sentinel);
+        if let Err(e) = cfg.save() {
+            self.show_toast(&format!("Errore salvataggio configurazione: {e}"));
+        } else {
+            self.refresh_batch_dest_ui();
+            self.refresh_target_backup_statuses();
+            self.show_toast("Cartella Target: Selezionate (cartella corrente)");
+        }
+    }
+
     fn reset_selected_target_dir(&self) {
-        self.imp().state.borrow_mut().selected_target_dir = None;
+        {
+            let mut st = self.imp().state.borrow_mut();
+            st.selected_target_dir = None;
+            st.pending_direct_copy_asset_id = None;
+            st.pending_direct_copy_auto_advance = false;
+        }
         let mut cfg = AppConfig::load_or_default();
         cfg.selected_target_dir = None;
         if let Err(e) = cfg.save() {
             self.show_toast(&format!("Errore salvataggio configurazione: {e}"));
         } else {
             self.refresh_batch_dest_ui();
-            self.show_toast("Ripristinata cartella predefinita Selezionate/");
+            self.refresh_target_backup_statuses();
+            self.show_toast("Cartella Target azzerata: verrà chiesta alla prossima selezione");
+        }
+    }
+
+    fn toggle_copy_include_jpg(&self) {
+        let next = {
+            let mut st = self.imp().state.borrow_mut();
+            st.copy_include_jpg = !st.copy_include_jpg;
+            st.copy_include_jpg
+        };
+        let mut cfg = AppConfig::load_or_default();
+        cfg.copy_include_jpg = next;
+        let _ = cfg.save();
+        self.refresh_batch_dest_ui();
+        self.show_toast(if next {
+            "Copia Target: RAW + JPG + XMP"
+        } else {
+            "Copia Target: solo RAW + XMP"
+        });
+    }
+
+    fn toggle_auto_advance_on_pick(&self) {
+        let next = {
+            let mut st = self.imp().state.borrow_mut();
+            st.auto_advance_on_pick = !st.auto_advance_on_pick;
+            st.auto_advance_on_pick
+        };
+        let mut cfg = AppConfig::load_or_default();
+        cfg.auto_advance_on_pick = next;
+        let _ = cfg.save();
+        self.apply_quick_cull_and_auto_ui();
+        self.refresh_batch_dest_ui();
+        self.show_toast(if next {
+            "Auto-Advance attivo"
+        } else {
+            "Auto-Advance disattivato"
+        });
+    }
+
+    fn toggle_quick_cull_mode(&self) {
+        let next = {
+            let mut st = self.imp().state.borrow_mut();
+            st.quick_cull_mode = !st.quick_cull_mode;
+            st.quick_cull_mode
+        };
+        if let Some(action) = self
+            .lookup_action("quick-cull-mode")
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_state(&next.to_variant());
+        }
+        let mut cfg = AppConfig::load_or_default();
+        cfg.quick_cull_mode = next;
+        let _ = cfg.save();
+        self.apply_quick_cull_and_auto_ui();
+        self.on_exif_visibility_changed();
+        self.show_toast(if next {
+            "Modalità Quick Cull attiva"
+        } else {
+            "Modalità Quick Cull disattivata"
+        });
+    }
+
+    fn apply_quick_cull_and_auto_ui(&self) {
+        let (
+            quick,
+            auto_adv,
+            is_grid,
+            has_items,
+            pill_enabled,
+            auto_btn,
+            quick_exit_btn,
+            quick_target_btn,
+            zoom_pill,
+            filmstrip_btn,
+            filmstrip,
+            sidebar_btn,
+            split_view,
+            pill_box,
+            zoom_bar,
+        ) = {
+            let st = self.imp().state.borrow();
+            (
+                st.quick_cull_mode,
+                st.auto_advance_on_pick,
+                self.is_grid_mode(),
+                st.filter_model.n_items() > 0,
+                st.pill_enabled,
+                st.auto_advance_btn.clone(),
+                st.quick_exit_btn.clone(),
+                st.quick_target_btn.clone(),
+                st.zoom_pill.clone(),
+                st.filmstrip_toggle_btn.clone(),
+                st.filmstrip.clone(),
+                st.sidebar_btn.clone(),
+                st.split_view.clone(),
+                st.pill_box.clone(),
+                st.zoom_bar.clone(),
+            )
+        };
+
+        if let Some(btn) = auto_btn {
+            btn.remove_css_class("iris-quick-pill");
+            btn.remove_css_class("iris-quick-pill-idle");
+            if auto_adv {
+                btn.add_css_class("iris-quick-pill");
+            } else {
+                btn.add_css_class("iris-quick-pill-idle");
+            }
+        }
+        if let Some(btn) = quick_exit_btn {
+            btn.set_visible(quick);
+        }
+        if let Some(btn) = quick_target_btn {
+            btn.set_visible(quick);
+        }
+        if let Some(zp) = zoom_pill {
+            zp.set_visible(!quick && !is_grid && has_items);
+        }
+        if let Some(btn) = filmstrip_btn {
+            btn.set_visible(!quick);
+            if let Some(fs) = filmstrip {
+                fs.set_revealed(!quick && btn.is_active());
+            }
+        }
+        if let Some(btn) = sidebar_btn {
+            btn.set_visible(!quick);
+            if let Some(sv) = split_view {
+                sv.set_show_sidebar(!quick && btn.is_active());
+            }
+        }
+        if let Some(pb) = pill_box {
+            pb.set_visible(!quick && pill_enabled && has_items);
+        }
+        if let Some(zb) = zoom_bar {
+            zb.widget().set_visible(!quick);
         }
     }
 
@@ -2456,17 +4052,30 @@ impl IrisWindow {
     }
 
     fn show_undo_toast(&self, message: &str) {
+        self.show_action_toast(message, "Annulla", |win| win.perform_undo());
+    }
+
+    fn show_retry_toast(&self, message: &str) {
+        self.show_action_toast(message, "Riprova", |win| win.retry_failed_target_copies());
+    }
+
+    fn show_action_toast(
+        &self,
+        message: &str,
+        button_label: &str,
+        on_click: impl Fn(&IrisWindow) + 'static,
+    ) {
         if let Some(toasts) = self.imp().state.borrow().toast_overlay.as_ref() {
             let toast = adw::Toast::builder()
                 .title(message)
-                .button_label("Annulla")
+                .button_label(button_label)
                 .use_markup(false)
                 .timeout(5)
                 .build();
             let win_weak = self.downgrade();
             toast.connect_button_clicked(move |_| {
                 if let Some(win) = win_weak.upgrade() {
-                    win.perform_undo();
+                    on_click(&win);
                 }
             });
             toasts.add_toast(toast);

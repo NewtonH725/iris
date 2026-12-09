@@ -9,22 +9,32 @@ use gtk4::prelude::*;
 use gtk4::{gdk, glib};
 
 use crate::core::cache::ImageCache;
-use crate::core::decoder::decode_thumbnail;
-use crate::core::types::{AssetKind, DecodedImage, PickFlag};
+use crate::core::decoder::{decode_thumbnail_cancellable, SHARED_THUMB_DECODE_EDGE};
+use crate::core::types::{AssetKind, DecodedImage, PickFlag, TargetSyncState};
 use crate::ui::exif_panel::apply_kind_badge;
 use crate::ui::photo_object::PhotoObject;
 
-const THUMB_DECODE_EDGE: u32 = 360;
 const MIN_CARD_SIZE: i32 = 140;
 const MAX_CARD_SIZE: i32 = 320;
 const DEFAULT_CARD_SIZE: i32 = 210;
 
 type HandlerMap =
     Rc<RefCell<HashMap<usize, (PhotoObject, Vec<glib::SignalHandlerId>, Arc<AtomicBool>)>>>;
+type BoundTargetMap = Rc<RefCell<HashMap<usize, Rc<Cell<(usize, bool)>>>>>;
 
 struct ThumbMsg {
     asset_id: usize,
     decoded: Option<Arc<DecodedImage>>,
+}
+
+pub struct CardStatusWidgets<'a> {
+    pub card: &'a gtk::Box,
+    pub picture: &'a gtk::Picture,
+    pub status_pill: &'a gtk::Box,
+    pub pick_sym: &'a gtk::Label,
+    pub target_sym: &'a gtk::Label,
+    pub target_spin: &'a gtk::Spinner,
+    pub stars_lbl: &'a gtk::Label,
 }
 
 /// Virtualized grid view backed by `gtk::GridView` and `gtk::SignalListItemFactory`.
@@ -36,11 +46,16 @@ pub struct IrisGridView {
 }
 
 impl IrisGridView {
-    pub fn new<F: Fn(u32) + 'static>(
+    pub fn new<F, R>(
         selection: &gtk::SingleSelection,
         cache: Arc<ImageCache>,
         on_activate: F,
-    ) -> Self {
+        on_request_remove_target: R,
+    ) -> Self
+    where
+        F: Fn(u32) + 'static,
+        R: Fn(usize) + 'static,
+    {
         let card_size = Rc::new(Cell::new(DEFAULT_CARD_SIZE));
         let cards: Rc<RefCell<Vec<glib::WeakRef<gtk::Box>>>> = Rc::new(RefCell::new(Vec::new()));
         let active_objects: Rc<RefCell<HashMap<usize, PhotoObject>>> =
@@ -48,6 +63,8 @@ impl IrisGridView {
         let pending_ids: Rc<RefCell<std::collections::HashSet<usize>>> =
             Rc::new(RefCell::new(std::collections::HashSet::new()));
         let handlers: HandlerMap = Rc::new(RefCell::new(HashMap::new()));
+        let bound_status_targets: BoundTargetMap = Rc::new(RefCell::new(HashMap::new()));
+        let on_remove_cb: Rc<dyn Fn(usize)> = Rc::new(on_request_remove_target);
 
         let (thumb_tx, thumb_rx) = async_channel::unbounded::<ThumbMsg>();
         let active_for_rx = Rc::clone(&active_objects);
@@ -60,7 +77,7 @@ impl IrisGridView {
                 if let Some(decoded) = msg.decoded {
                     cache_for_rx.insert_thumbnail(
                         msg.asset_id,
-                        THUMB_DECODE_EDGE,
+                        SHARED_THUMB_DECODE_EDGE,
                         Arc::clone(&decoded),
                     );
                     if let Some(photo_obj) = active_for_rx.borrow().get(&msg.asset_id) {
@@ -75,6 +92,8 @@ impl IrisGridView {
 
         let card_size_setup = Rc::clone(&card_size);
         let cards_setup = Rc::clone(&cards);
+        let status_targets_setup = Rc::clone(&bound_status_targets);
+        let remove_cb_setup = Rc::clone(&on_remove_cb);
         factory.connect_setup(move |_, item| {
             let Some(list_item) = item.downcast_ref::<gtk::ListItem>() else {
                 return;
@@ -96,13 +115,47 @@ impl IrisGridView {
             picture.set_vexpand(true);
             overlay.set_child(Some(&picture));
 
-            let pick_dot = gtk::Label::new(None);
-            pick_dot.add_css_class("iris-pick-dot");
-            pick_dot.set_halign(gtk::Align::Start);
-            pick_dot.set_valign(gtk::Align::Start);
-            pick_dot.set_margin_top(6);
-            pick_dot.set_margin_start(6);
-            overlay.add_overlay(&pick_dot);
+            let status_pill = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            status_pill.add_css_class("iris-card-status-pill");
+            status_pill.set_halign(gtk::Align::Start);
+            status_pill.set_valign(gtk::Align::Start);
+            status_pill.set_margin_top(6);
+            status_pill.set_margin_start(6);
+            status_pill.set_visible(false);
+
+            let pick_sym = gtk::Label::new(None);
+            pick_sym.set_visible(false);
+
+            let target_sym = gtk::Label::new(None);
+            target_sym.set_visible(false);
+
+            let target_spin = gtk::Spinner::new();
+            target_spin.set_size_request(12, 12);
+            target_spin.set_visible(false);
+
+            status_pill.append(&pick_sym);
+            status_pill.append(&target_sym);
+            status_pill.append(&target_spin);
+
+            let target_state_cell = Rc::new(Cell::new((0usize, false)));
+            status_targets_setup
+                .borrow_mut()
+                .insert(list_item.as_ptr() as usize, Rc::clone(&target_state_cell));
+
+            let click = gtk::GestureClick::new();
+            click.set_button(1);
+            let remove_cb = Rc::clone(&remove_cb_setup);
+            let cell_for_click = Rc::clone(&target_state_cell);
+            click.connect_released(move |gesture, _, _, _| {
+                let (asset_id, is_backed_up) = cell_for_click.get();
+                if is_backed_up && asset_id != 0 {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    remove_cb(asset_id);
+                }
+            });
+            status_pill.add_controller(click);
+
+            overlay.add_overlay(&status_pill);
 
             let kind_badge = gtk::Label::new(None);
             kind_badge.add_css_class("iris-badge");
@@ -141,6 +194,7 @@ impl IrisGridView {
         let active_bind = Rc::clone(&active_objects);
         let pending_bind = Rc::clone(&pending_ids);
         let handlers_bind = Rc::clone(&handlers);
+        let status_targets_bind = Rc::clone(&bound_status_targets);
         let tx_bind = thumb_tx.clone();
 
         factory.connect_bind(move |_, item| {
@@ -163,14 +217,19 @@ impl IrisGridView {
             let Some(picture) = overlay.child().and_downcast::<gtk::Picture>() else {
                 return;
             };
-            let Some(pick_dot) = overlay
-                .first_child()
-                .and_then(|_| picture.next_sibling())
-                .and_downcast::<gtk::Label>()
-            else {
+            let Some(status_pill) = picture.next_sibling().and_downcast::<gtk::Box>() else {
                 return;
             };
-            let Some(kind_badge) = pick_dot.next_sibling().and_downcast::<gtk::Label>() else {
+            let Some(pick_sym) = status_pill.first_child().and_downcast::<gtk::Label>() else {
+                return;
+            };
+            let Some(target_sym) = pick_sym.next_sibling().and_downcast::<gtk::Label>() else {
+                return;
+            };
+            let Some(target_spin) = target_sym.next_sibling().and_downcast::<gtk::Spinner>() else {
+                return;
+            };
+            let Some(kind_badge) = status_pill.next_sibling().and_downcast::<gtk::Label>() else {
                 return;
             };
             let Some(footer) = overlay.next_sibling().and_downcast::<gtk::Box>() else {
@@ -190,12 +249,56 @@ impl IrisGridView {
                 apply_kind_badge(&kind_badge, AssetKind::RawOnly);
             }
 
-            apply_culling_visuals(&card, &picture, &pick_dot, &stars_lbl, &photo_obj);
+            let key = list_item.as_ptr() as usize;
+            let status_cell_opt = status_targets_bind.borrow().get(&key).cloned();
+
+            let refresh_visuals = {
+                let status_cell = status_cell_opt.clone();
+                move |po: &PhotoObject,
+                      c: &gtk::Box,
+                      pic: &gtk::Picture,
+                      pill: &gtk::Box,
+                      ps: &gtk::Label,
+                      ts: &gtk::Label,
+                      tsp: &gtk::Spinner,
+                      sl: &gtk::Label| {
+                    let backed =
+                        TargetSyncState::from_u8(po.target_sync_state()) == TargetSyncState::Copied;
+                    if let Some(ref cell) = status_cell {
+                        cell.set((po.asset_id() as usize, backed));
+                    }
+                    apply_culling_visuals(
+                        CardStatusWidgets {
+                            card: c,
+                            picture: pic,
+                            status_pill: pill,
+                            pick_sym: ps,
+                            target_sym: ts,
+                            target_spin: tsp,
+                            stars_lbl: sl,
+                        },
+                        po,
+                    );
+                }
+            };
+
+            refresh_visuals(
+                &photo_obj,
+                &card,
+                &picture,
+                &status_pill,
+                &pick_sym,
+                &target_sym,
+                &target_spin,
+                &stars_lbl,
+            );
 
             let cancel = Arc::new(AtomicBool::new(false));
             if let Some(tex) = photo_obj.thumbnail() {
                 picture.set_paintable(Some(&tex));
-            } else if let Some(cached) = cache_bind.peek_thumbnail(asset_id, THUMB_DECODE_EDGE) {
+            } else if let Some(cached) =
+                cache_bind.peek_or_scale_thumbnail(asset_id, SHARED_THUMB_DECODE_EDGE)
+            {
                 let tex = texture_from_decoded(&cached);
                 photo_obj.set_thumbnail(&tex);
                 picture.set_paintable(Some(&tex));
@@ -213,9 +316,13 @@ impl IrisGridView {
                                 });
                                 return;
                             }
-                            let decoded = decode_thumbnail(&asset, THUMB_DECODE_EDGE)
-                                .ok()
-                                .map(Arc::new);
+                            let decoded = decode_thumbnail_cancellable(
+                                &asset,
+                                SHARED_THUMB_DECODE_EDGE,
+                                &|| cancel_bg.load(Ordering::Relaxed),
+                            )
+                            .ok()
+                            .map(Arc::new);
                             let _ = tx.send_blocking(ThumbMsg { asset_id, decoded });
                         });
                     } else {
@@ -225,42 +332,65 @@ impl IrisGridView {
             }
 
             // Reactive bindings cleaned up on unbind
-            let card_c = card.clone();
-            let pic_c = picture.clone();
-            let dot_c = pick_dot.clone();
-            let stars_c = stars_lbl.clone();
-            let h1 = photo_obj.connect_notify_local(Some("rating"), move |po, _| {
-                apply_culling_visuals(&card_c, &pic_c, &dot_c, &stars_c, po);
-            });
+            let make_visual_cb = |po: &PhotoObject| {
+                let c = card.clone();
+                let pic = picture.clone();
+                let pill = status_pill.clone();
+                let ps = pick_sym.clone();
+                let ts = target_sym.clone();
+                let tsp = target_spin.clone();
+                let sl = stars_lbl.clone();
+                let cell = status_cell_opt.clone();
+                let _ = po;
+                move |p: &PhotoObject, _: &glib::ParamSpec| {
+                    let backed =
+                        TargetSyncState::from_u8(p.target_sync_state()) == TargetSyncState::Copied;
+                    if let Some(ref cell) = cell {
+                        cell.set((p.asset_id() as usize, backed));
+                    }
+                    apply_culling_visuals(
+                        CardStatusWidgets {
+                            card: &c,
+                            picture: &pic,
+                            status_pill: &pill,
+                            pick_sym: &ps,
+                            target_sym: &ts,
+                            target_spin: &tsp,
+                            stars_lbl: &sl,
+                        },
+                        p,
+                    );
+                }
+            };
 
-            let card_c2 = card.clone();
-            let pic_c2 = picture.clone();
-            let dot_c2 = pick_dot.clone();
-            let stars_c2 = stars_lbl.clone();
-            let h2 = photo_obj.connect_notify_local(Some("pick-flag"), move |po, _| {
-                apply_culling_visuals(&card_c2, &pic_c2, &dot_c2, &stars_c2, po);
-            });
+            let h1 = photo_obj.connect_notify_local(Some("rating"), make_visual_cb(&photo_obj));
+            let h2 = photo_obj.connect_notify_local(Some("pick-flag"), make_visual_cb(&photo_obj));
+            let h3 = photo_obj
+                .connect_notify_local(Some("target-sync-state"), make_visual_cb(&photo_obj));
 
             let pic_c3 = picture.clone();
-            let h3 = photo_obj.connect_notify_local(Some("thumbnail"), move |po, _| {
+            let h4 = photo_obj.connect_notify_local(Some("thumbnail"), move |po, _| {
                 if let Some(tex) = po.thumbnail() {
                     pic_c3.set_paintable(Some(&tex));
                 }
             });
 
-            let key = list_item.as_ptr() as usize;
             handlers_bind
                 .borrow_mut()
-                .insert(key, (photo_obj, vec![h1, h2, h3], cancel));
+                .insert(key, (photo_obj, vec![h1, h2, h3, h4], cancel));
         });
 
         let active_unbind = Rc::clone(&active_objects);
         let handlers_unbind = Rc::clone(&handlers);
+        let status_targets_unbind = Rc::clone(&bound_status_targets);
         factory.connect_unbind(move |_, item| {
             let Some(list_item) = item.downcast_ref::<gtk::ListItem>() else {
                 return;
             };
             let key = list_item.as_ptr() as usize;
+            if let Some(cell) = status_targets_unbind.borrow().get(&key) {
+                cell.set((0, false));
+            }
             if let Some((po, ids, cancel)) = handlers_unbind.borrow_mut().remove(&key) {
                 cancel.store(true, Ordering::Relaxed);
                 for id in ids {
@@ -274,6 +404,15 @@ impl IrisGridView {
                         picture.set_paintable(gdk::Paintable::NONE);
                     }
                 }
+            }
+        });
+
+        let status_targets_teardown = Rc::clone(&bound_status_targets);
+        factory.connect_teardown(move |_, item| {
+            if let Some(list_item) = item.downcast_ref::<gtk::ListItem>() {
+                status_targets_teardown
+                    .borrow_mut()
+                    .remove(&(list_item.as_ptr() as usize));
             }
         });
 
@@ -342,46 +481,78 @@ impl IrisGridView {
     }
 }
 
-pub fn apply_culling_visuals(
-    card: &gtk::Box,
-    picture: &gtk::Picture,
-    pick_dot: &gtk::Label,
-    stars_lbl: &gtk::Label,
-    photo_obj: &PhotoObject,
-) {
-    card.remove_css_class("iris-card-picked");
-    card.remove_css_class("iris-card-rejected");
-    pick_dot.remove_css_class("iris-pick-dot-picked");
-    pick_dot.remove_css_class("iris-pick-dot-rejected");
+pub fn apply_culling_visuals(w: CardStatusWidgets<'_>, photo_obj: &PhotoObject) {
+    w.card.remove_css_class("iris-card-picked");
+    w.card.remove_css_class("iris-card-rejected");
+    w.pick_sym.remove_css_class("iris-status-sym-picked");
+    w.pick_sym.remove_css_class("iris-status-sym-rejected");
+    w.target_sym.remove_css_class("iris-status-sym-picked");
+    w.target_sym.remove_css_class("iris-status-sym-error");
 
-    match PickFlag::from_u8(photo_obj.pick_flag()) {
-        PickFlag::Picked => {
-            card.add_css_class("iris-card-picked");
-            pick_dot.add_css_class("iris-pick-dot-picked");
-            pick_dot.set_text("●");
-            pick_dot.set_visible(true);
-            picture.set_opacity(1.0);
-        }
+    let pick = PickFlag::from_u8(photo_obj.pick_flag());
+    let sync = TargetSyncState::from_u8(photo_obj.target_sync_state());
+
+    match pick {
         PickFlag::Rejected => {
-            card.add_css_class("iris-card-rejected");
-            pick_dot.add_css_class("iris-pick-dot-rejected");
-            pick_dot.set_text("✕");
-            pick_dot.set_visible(true);
-            picture.set_opacity(0.45);
+            w.card.add_css_class("iris-card-rejected");
+            w.picture.set_opacity(0.45);
+            w.pick_sym.add_css_class("iris-status-sym-rejected");
+            w.pick_sym.set_text("✕");
+            w.pick_sym.set_visible(true);
+        }
+        PickFlag::Picked => {
+            w.card.add_css_class("iris-card-picked");
+            w.picture.set_opacity(1.0);
+            w.pick_sym.add_css_class("iris-status-sym-picked");
+            w.pick_sym.set_text("●");
+            w.pick_sym.set_visible(true);
         }
         PickFlag::None => {
-            pick_dot.set_visible(false);
-            picture.set_opacity(1.0);
+            if sync == TargetSyncState::Copied {
+                w.card.add_css_class("iris-card-picked");
+            }
+            w.picture.set_opacity(1.0);
+            w.pick_sym.set_visible(false);
         }
     }
 
+    match sync {
+        TargetSyncState::Copied => {
+            w.target_sym.add_css_class("iris-status-sym-picked");
+            w.target_sym.set_text("✓");
+            w.target_sym.set_visible(true);
+            w.target_spin.stop();
+            w.target_spin.set_visible(false);
+        }
+        TargetSyncState::Queued | TargetSyncState::Copying => {
+            w.target_sym.set_visible(false);
+            w.target_spin.set_visible(true);
+            w.target_spin.start();
+        }
+        TargetSyncState::Error => {
+            w.target_sym.add_css_class("iris-status-sym-error");
+            w.target_sym.set_text("!");
+            w.target_sym.set_visible(true);
+            w.target_spin.stop();
+            w.target_spin.set_visible(false);
+        }
+        TargetSyncState::NotCopied => {
+            w.target_sym.set_visible(false);
+            w.target_spin.stop();
+            w.target_spin.set_visible(false);
+        }
+    }
+
+    w.status_pill
+        .set_visible(pick != PickFlag::None || sync != TargetSyncState::NotCopied);
+
     let r = photo_obj.rating().min(5);
     if r > 0 {
-        stars_lbl.set_text(&"★".repeat(r as usize));
-        stars_lbl.set_visible(true);
+        w.stars_lbl.set_text(&"★".repeat(r as usize));
+        w.stars_lbl.set_visible(true);
     } else {
-        stars_lbl.set_text("");
-        stars_lbl.set_visible(false);
+        w.stars_lbl.set_text("");
+        w.stars_lbl.set_visible(false);
     }
 }
 

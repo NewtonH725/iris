@@ -45,9 +45,10 @@ python3 execution/uninstall_local.py
 | Hold click sinistro | Anteprima 100% temporanea sul cursore |
 | `I` / `Tab` | Pannello EXIF+Istogramma / Pillola dati |
 | `F11` / `F` | Schermo intero borderless |
-| `P` / `X` / `U` | Picked / Scartata / Rimuovi flag |
+| `P` / `X` / `U` | Picked (+ copia Target) / Scartata / Rimuovi flag |
 | `0`–`5` | Stelle (`0` azzera) |
-| `Canc` | Sposta coppia nel Cestino |
-| `Shift+C` / `Shift+M` | Copia / Sposta coppia in `Selezionate/` |
+| `Canc` / `Shift+Canc` | Sposta coppia nel Cestino / Rimuovi copia dal Target |
+| `Q` / `Shift+A` | Modalità Quick Cull / Auto-Advance dopo Pick |
+| `Shift+C` / `Shift+M` | Copia / Sposta coppia in `Selezionate/` o Target |
 | `Ctrl+Z` | Annulla ultima azione |
 | `?` | Finestra completa scorciatoie |

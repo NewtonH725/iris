@@ -285,7 +285,7 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
                 keys: &["F11 / F", "Esc"],
             },
             StepItem {
-                text: "Culling: Picked / Scartata / Rimuovi flag",
+                text: "Culling: Picked (+ copia Target) / Scartata / Rimuovi flag",
                 keys: &["P", "X", "U"],
             },
             StepItem {
@@ -293,8 +293,16 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
                 keys: &["1–5", "0"],
             },
             StepItem {
-                text: "Copia / Sposta coppia nella cartella SELEZIONATE",
+                text: "Modalità Quick Cull / Auto-Advance dopo Pick",
+                keys: &["Q", "Shift+A"],
+            },
+            StepItem {
+                text: "Copia / Sposta coppia nella cartella Target",
                 keys: &["Shift+C", "Shift+M"],
+            },
+            StepItem {
+                text: "Rimuovi copia da Target (con conferma)",
+                keys: &["Shift+Canc"],
             },
             StepItem {
                 text: "Sposta coppia nel Cestino / Annulla ultima azione",
