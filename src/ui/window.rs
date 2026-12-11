@@ -21,7 +21,7 @@ use crate::core::decoder::{
     decode_full_preview_with_options, populate_histogram_and_extended_exif,
 };
 use crate::core::scanner::{
-    read_xmp_batch, scan_path_with_options, SortOrder, DEFAULT_DEFER_XMP_THRESHOLD,
+    read_xmp_batch, scan_path_with_exclusions, SortOrder, DEFAULT_DEFER_XMP_THRESHOLD,
 };
 use crate::core::sync_queue::{IoSyncQueue, SyncQueueEvent};
 use crate::core::target_matcher::{list_target_entries, match_assets_against_target};
@@ -395,14 +395,21 @@ impl IrisWindow {
         win
     }
 
-    /// Scans a file or directory and populates the shared reactive `ListStore`.
+    /// Scans a file or directory (recursively) and populates the shared reactive `ListStore`.
     pub fn open_path(&self, path: PathBuf) {
+        let selected_target_dir = self.imp().state.borrow().selected_target_dir.clone();
+        let excluded_target_dir = if path.is_dir() {
+            resolve_configured_target_dir(Some(&path), selected_target_dir.as_deref())
+        } else {
+            None
+        };
         let (tx, rx) = async_channel::bounded::<IrisResult<crate::core::scanner::ScanResult>>(1);
         std::thread::spawn(move || {
-            let res = scan_path_with_options(
+            let res = scan_path_with_exclusions(
                 &path,
                 SortOrder::NaturalName,
                 Some(DEFAULT_DEFER_XMP_THRESHOLD),
+                excluded_target_dir.as_deref(),
             );
             let _ = tx.send_blocking(res);
         });
@@ -415,7 +422,9 @@ impl IrisWindow {
             match rx.recv().await {
                 Ok(Ok(scan)) => {
                     if scan.assets.is_empty() {
-                        win.show_toast("Nessuna foto RAW o JPG trovata nella cartella.");
+                        win.show_toast(
+                            "Nessuna foto RAW o JPG trovata nella cartella o nelle sottocartelle.",
+                        );
                         return;
                     }
                     let start_idx = scan.selected_index.unwrap_or(0) as u32;
