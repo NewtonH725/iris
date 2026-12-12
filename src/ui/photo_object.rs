@@ -1,9 +1,10 @@
 use std::cell::{Cell, RefCell};
 
+use gtk4 as _;
+use gtk4::glib;
 use gtk4::glib::Properties;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
-use gtk4::{gdk, glib};
 
 use crate::core::types::{
     AssetKind, CullingMetadata, PhotoAsset, PickFlag, TargetAssetStatus, TargetFileRef,
@@ -28,8 +29,6 @@ mod imp {
         pick_flag: Cell<u8>,
         #[property(get, set)]
         target_sync_state: Cell<u8>,
-        #[property(get, set)]
-        thumbnail: RefCell<Option<gdk::Texture>>,
 
         pub(super) asset: RefCell<Option<PhotoAsset>>,
         pub(super) target_refs: RefCell<Vec<TargetFileRef>>,

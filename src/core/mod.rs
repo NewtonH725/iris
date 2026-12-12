@@ -9,6 +9,7 @@ pub mod raf_fastpath;
 pub mod scanner;
 pub mod sync_queue;
 pub mod target_matcher;
+pub mod thumb_pool;
 pub mod types;
 pub mod updater;
 pub mod xmp;

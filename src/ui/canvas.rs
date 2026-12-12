@@ -211,22 +211,19 @@ impl IrisCanvas {
 
     /// Uploads a `DecodedImage` into a GPU-backed `gdk::MemoryTexture` and resets zoom to `Fit`.
     pub fn set_image(&self, decoded: &DecodedImage) {
-        let stride = (decoded.width as usize) * 4;
-        let bytes = glib::Bytes::from(&*decoded.rgba_bytes);
-        let texture = gdk::MemoryTexture::new(
-            decoded.width as i32,
-            decoded.height as i32,
-            gdk::MemoryFormat::R8g8b8a8,
-            &bytes,
-            stride,
-        );
+        let Some(tex) = crate::ui::grid_view::texture_from_decoded(decoded)
+            .and_then(|t| t.downcast::<gdk::MemoryTexture>().ok())
+        else {
+            self.clear();
+            return;
+        };
 
         {
             let mut st = self.imp().state.borrow_mut();
             if let Some(id) = st.hold_timer.take() {
                 id.remove();
             }
-            st.texture = Some(texture);
+            st.texture = Some(tex);
             st.img_width = decoded.width;
             st.img_height = decoded.height;
             st.zoom_mode = Some(ZoomMode::Fit);

@@ -17,6 +17,27 @@ use crate::core::types::{
 };
 
 pub const SHARED_THUMB_DECODE_EDGE: u32 = 320;
+const MAX_DECODED_EDGE: u32 = 16_384;
+const MAX_DECODED_RGBA_BYTES: usize = 512 * 1024 * 1024;
+const MAX_STANDARD_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+pub(crate) fn checked_rgba_len(width: u32, height: u32) -> IrisResult<usize> {
+    if width == 0 || height == 0 || width > MAX_DECODED_EDGE || height > MAX_DECODED_EDGE {
+        return Err(IrisError::Decode(format!(
+            "Invalid or oversized image dimensions: {width}x{height}"
+        )));
+    }
+    let len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| IrisError::Decode(format!("Pixel buffer overflow: {width}x{height}")))?;
+    if len > MAX_DECODED_RGBA_BYTES {
+        return Err(IrisError::Decode(format!(
+            "Decoded image buffer exceeds limit ({len} bytes)"
+        )));
+    }
+    Ok(len)
+}
 
 fn decode_full_rgba(
     asset: &PhotoAsset,
@@ -52,6 +73,15 @@ fn decode_full_rgba(
             decode_raw_file(raw_path, allow_slow_raw_fallback)?
         }
     };
+
+    let expected_len = checked_rgba_len(width, height)?;
+    if rgba_raw.len() < expected_len {
+        return Err(IrisError::Decode(format!(
+            "Truncated RGBA buffer for {} ({width}x{height}: got {}, need {expected_len})",
+            asset.stem,
+            rgba_raw.len()
+        )));
+    }
 
     if is_cancelled() {
         return Err(IrisError::Cancelled);
@@ -191,12 +221,20 @@ fn resize_rgba_lanczos3(
     rgba_slice: &[u8],
     max_edge: u32,
 ) -> IrisResult<(u32, u32, Vec<u8>)> {
+    let required_len = checked_rgba_len(full_w, full_h)?;
+    if rgba_slice.len() < required_len {
+        return Err(IrisError::Resize(format!(
+            "Source buffer too small ({}, need {required_len})",
+            rgba_slice.len()
+        )));
+    }
+
     let max_dim = full_w.max(full_h);
     let scale = max_edge as f32 / max_dim as f32;
     let dst_w = ((full_w as f32 * scale).round() as u32).max(1);
     let dst_h = ((full_h as f32 * scale).round() as u32).max(1);
 
-    let src_img = ImageRef::new(full_w, full_h, rgba_slice, PixelType::U8x4)
+    let src_img = ImageRef::new(full_w, full_h, &rgba_slice[..required_len], PixelType::U8x4)
         .map_err(|e| IrisError::Resize(e.to_string()))?;
 
     let mut dst_img = Image::new(dst_w, dst_h, PixelType::U8x4);
@@ -254,6 +292,24 @@ pub fn decode_thumbnail_cancellable(
     })
 }
 
+fn read_bounded_image_bytes(path: &Path) -> IrisResult<Vec<u8>> {
+    let meta = fs::metadata(path)?;
+    let len = meta.len();
+    if len == 0 {
+        return Err(IrisError::Decode(format!(
+            "Empty image file (0 bytes): {}",
+            path.display()
+        )));
+    }
+    if len > MAX_STANDARD_FILE_BYTES {
+        return Err(IrisError::Decode(format!(
+            "Image file exceeds max supported size ({len} bytes): {}",
+            path.display()
+        )));
+    }
+    Ok(fs::read(path)?)
+}
+
 fn decode_standard_file(
     path: &Path,
     raw_exif_fallback: Option<&Path>,
@@ -264,8 +320,8 @@ fn decode_standard_file(
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
 
+    let bytes = read_bounded_image_bytes(path)?;
     if ext == "jpg" || ext == "jpeg" {
-        let bytes = fs::read(path)?;
         let mut exif = read_exif_from_jpeg_bytes(&bytes);
         if exif.camera_model.is_none() {
             if let Some(raw_p) = raw_exif_fallback {
@@ -278,11 +334,11 @@ fn decode_standard_file(
         let (w, h, rgba) = decode_jpeg_to_rgba(&bytes)?;
         Ok((w, h, rgba, exif, "JPG".to_string()))
     } else {
-        let bytes = fs::read(path)?;
         let dyn_img = image::load_from_memory(&bytes)
             .map_err(|e| IrisError::Decode(format!("{}: {e}", path.display())))?;
         let rgba_img = dyn_img.to_rgba8();
         let (w, h) = rgba_img.dimensions();
+        checked_rgba_len(w, h)?;
         let exif = read_exif_from_path(path);
         Ok((w, h, rgba_img.into_raw(), exif, ext.to_ascii_uppercase()))
     }
@@ -335,7 +391,7 @@ fn decode_raw_file(
             if !read_raw_container_exif && exif.camera_model.is_none() {
                 exif = read_exif_from_path(path);
             }
-            let rgba = rgb8_to_rgba8(&data);
+            let rgba = rgb8_to_rgba8(width, height, &data)?;
             Ok((width, height, rgba, exif, "LibRaw-Demosaic".to_string()))
         }
     }
@@ -343,7 +399,15 @@ fn decode_raw_file(
 
 /// Decodes JPEG bytes directly to RGBA8 using `zune-jpeg` SIMD decoder.
 pub fn decode_jpeg_to_rgba(bytes: &[u8]) -> IrisResult<(u32, u32, Vec<u8>)> {
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    if bytes.len() < 4 {
+        return Err(IrisError::Decode(
+            "JPEG buffer too short to decode".to_string(),
+        ));
+    }
+    let options = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGBA)
+        .set_max_width(MAX_DECODED_EDGE as usize)
+        .set_max_height(MAX_DECODED_EDGE as usize);
     let mut decoder = JpegDecoder::new_with_options(bytes, options);
     let pixels = decoder
         .decode()
@@ -351,19 +415,35 @@ pub fn decode_jpeg_to_rgba(bytes: &[u8]) -> IrisResult<(u32, u32, Vec<u8>)> {
     let info = decoder
         .info()
         .ok_or_else(|| IrisError::Decode("zune-jpeg missing image info".to_string()))?;
-    Ok((info.width as u32, info.height as u32, pixels))
+    let w = info.width as u32;
+    let h = info.height as u32;
+    let expected = checked_rgba_len(w, h)?;
+    if pixels.len() < expected {
+        return Err(IrisError::Decode(format!(
+            "Truncated decoded JPEG pixel buffer ({w}x{h}: got {}, need {expected})",
+            pixels.len()
+        )));
+    }
+    Ok((w, h, pixels))
 }
 
-fn rgb8_to_rgba8(rgb: &[u8]) -> Vec<u8> {
-    let pixel_count = rgb.len() / 3;
-    let mut rgba = Vec::with_capacity(pixel_count * 4);
-    for chunk in rgb.as_chunks::<3>().0 {
+fn rgb8_to_rgba8(width: u32, height: u32, rgb: &[u8]) -> IrisResult<Vec<u8>> {
+    let expected_rgba = checked_rgba_len(width, height)?;
+    let expected_rgb = (expected_rgba / 4) * 3;
+    if rgb.len() < expected_rgb {
+        return Err(IrisError::Decode(format!(
+            "Truncated RGB8 buffer ({width}x{height}: got {}, need {expected_rgb})",
+            rgb.len()
+        )));
+    }
+    let mut rgba = Vec::with_capacity(expected_rgba);
+    for chunk in rgb[..expected_rgb].as_chunks::<3>().0 {
         rgba.push(chunk[0]);
         rgba.push(chunk[1]);
         rgba.push(chunk[2]);
         rgba.push(255);
     }
-    rgba
+    Ok(rgba)
 }
 
 /// Applies EXIF orientation (`1..=8`) in RAM on an RGBA8 buffer.
@@ -377,9 +457,12 @@ pub fn apply_exif_orientation(
         return (width, height, rgba);
     }
 
+    let Ok(expected) = checked_rgba_len(width, height) else {
+        return (width, height, rgba);
+    };
     let w = width as usize;
     let h = height as usize;
-    if rgba.len() < w * h * 4 {
+    if rgba.len() < expected {
         return (width, height, rgba);
     }
 
@@ -459,5 +542,18 @@ mod tests {
         assert_eq!(thumb.width, 320);
         assert_eq!(thumb.height, 240);
         assert!(!thumb.is_extended_metadata_ready);
+    }
+
+    #[test]
+    fn corrupt_and_zero_dimension_guards_return_errors_instead_of_panicking() {
+        assert!(checked_rgba_len(0, 100).is_err());
+        assert!(checked_rgba_len(100, 0).is_err());
+        assert!(checked_rgba_len(20_000, 20_000).is_err());
+        assert!(decode_jpeg_to_rgba(&[]).is_err());
+        assert!(decode_jpeg_to_rgba(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]).is_err());
+        assert!(rgb8_to_rgba8(100, 100, &[1, 2, 3]).is_err());
+
+        let empty_raw = PathBuf::from("/nonexistent_iris_test_zero.raf");
+        assert!(crate::core::libraw_ffi::extract_preview_or_fallback(&empty_raw).is_err());
     }
 }

@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -8,8 +8,8 @@ use gtk4 as gtk;
 use gtk4::prelude::*;
 use gtk4::{gdk, glib};
 
-use crate::core::cache::ImageCache;
-use crate::core::decoder::{decode_thumbnail_cancellable, SHARED_THUMB_DECODE_EDGE};
+use crate::core::decoder::SHARED_THUMB_DECODE_EDGE;
+use crate::core::thumb_pool::{ThumbResult, ThumbnailWorkerPool};
 use crate::core::types::{AssetKind, DecodedImage, PickFlag, TargetSyncState};
 use crate::ui::exif_panel::apply_kind_badge;
 use crate::ui::photo_object::PhotoObject;
@@ -17,14 +17,20 @@ use crate::ui::photo_object::PhotoObject;
 const MIN_CARD_SIZE: i32 = 140;
 const MAX_CARD_SIZE: i32 = 320;
 const DEFAULT_CARD_SIZE: i32 = 210;
+const THUMB_CHANNEL_CAP: usize = 256;
+const MAX_RX_BATCH_PER_TICK: usize = 16;
 
 type HandlerMap =
     Rc<RefCell<HashMap<usize, (PhotoObject, Vec<glib::SignalHandlerId>, Arc<AtomicBool>)>>>;
 type BoundTargetMap = Rc<RefCell<HashMap<usize, Rc<Cell<(usize, bool)>>>>>;
+type ActivePicturesMap = Rc<RefCell<HashMap<usize, (usize, gtk::Picture)>>>;
 
-struct ThumbMsg {
-    asset_id: usize,
-    decoded: Option<Arc<DecodedImage>>,
+struct ArcRgbaBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for ArcRgbaBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
 }
 
 pub struct CardStatusWidgets<'a> {
@@ -48,7 +54,7 @@ pub struct IrisGridView {
 impl IrisGridView {
     pub fn new<F, R>(
         selection: &gtk::SingleSelection,
-        cache: Arc<ImageCache>,
+        thumb_pool: Arc<ThumbnailWorkerPool>,
         on_activate: F,
         on_request_remove_target: R,
     ) -> Self
@@ -58,31 +64,55 @@ impl IrisGridView {
     {
         let card_size = Rc::new(Cell::new(DEFAULT_CARD_SIZE));
         let cards: Rc<RefCell<Vec<glib::WeakRef<gtk::Box>>>> = Rc::new(RefCell::new(Vec::new()));
-        let active_objects: Rc<RefCell<HashMap<usize, PhotoObject>>> =
-            Rc::new(RefCell::new(HashMap::new()));
-        let pending_ids: Rc<RefCell<std::collections::HashSet<usize>>> =
-            Rc::new(RefCell::new(std::collections::HashSet::new()));
+        let active_pictures: ActivePicturesMap = Rc::new(RefCell::new(HashMap::new()));
+        let pending_ids: Rc<RefCell<HashSet<usize>>> = Rc::new(RefCell::new(HashSet::new()));
+        let pending_epoch = Rc::new(Cell::new(thumb_pool.current_folder_epoch()));
         let handlers: HandlerMap = Rc::new(RefCell::new(HashMap::new()));
         let bound_status_targets: BoundTargetMap = Rc::new(RefCell::new(HashMap::new()));
         let on_remove_cb: Rc<dyn Fn(usize)> = Rc::new(on_request_remove_target);
 
-        let (thumb_tx, thumb_rx) = async_channel::unbounded::<ThumbMsg>();
-        let active_for_rx = Rc::clone(&active_objects);
+        let (thumb_tx, thumb_rx) = async_channel::bounded::<ThumbResult>(THUMB_CHANNEL_CAP);
+        let pictures_for_rx = Rc::clone(&active_pictures);
         let pending_for_rx = Rc::clone(&pending_ids);
-        let cache_for_rx = Arc::clone(&cache);
+        let pending_epoch_rx = Rc::clone(&pending_epoch);
+        let pool_for_rx = Arc::clone(&thumb_pool);
 
         glib::spawn_future_local(async move {
-            while let Ok(msg) = thumb_rx.recv().await {
-                pending_for_rx.borrow_mut().remove(&msg.asset_id);
-                if let Some(decoded) = msg.decoded {
-                    cache_for_rx.insert_thumbnail(
-                        msg.asset_id,
-                        SHARED_THUMB_DECODE_EDGE,
-                        Arc::clone(&decoded),
-                    );
-                    if let Some(photo_obj) = active_for_rx.borrow().get(&msg.asset_id) {
-                        let tex = texture_from_decoded(&decoded);
-                        photo_obj.set_thumbnail(&tex);
+            let apply_msg = |msg: ThumbResult| {
+                let current_epoch = pool_for_rx.current_folder_epoch();
+                if pending_epoch_rx.get() != current_epoch {
+                    pending_epoch_rx.set(current_epoch);
+                    pending_for_rx.borrow_mut().clear();
+                } else {
+                    pending_for_rx.borrow_mut().remove(&msg.asset_id);
+                }
+
+                if msg.epoch != current_epoch {
+                    return;
+                }
+                let Some(decoded) = msg.decoded else {
+                    return;
+                };
+                let Some(tex) = texture_from_decoded(&decoded) else {
+                    return;
+                };
+                let bound: Vec<gtk::Picture> = pictures_for_rx
+                    .borrow()
+                    .values()
+                    .filter(|(id, _)| *id == msg.asset_id)
+                    .map(|(_, pic)| pic.clone())
+                    .collect();
+                for pic in bound {
+                    pic.set_paintable(Some(&tex));
+                }
+            };
+
+            while let Ok(first) = thumb_rx.recv().await {
+                apply_msg(first);
+                for _ in 1..MAX_RX_BATCH_PER_TICK {
+                    match thumb_rx.try_recv() {
+                        Ok(msg) => apply_msg(msg),
+                        Err(_) => break,
                     }
                 }
             }
@@ -190,12 +220,13 @@ impl IrisGridView {
             list_item.set_child(Some(&card));
         });
 
-        let cache_bind = Arc::clone(&cache);
-        let active_bind = Rc::clone(&active_objects);
+        let pool_bind = Arc::clone(&thumb_pool);
+        let pictures_bind = Rc::clone(&active_pictures);
         let pending_bind = Rc::clone(&pending_ids);
+        let pending_epoch_bind = Rc::clone(&pending_epoch);
         let handlers_bind = Rc::clone(&handlers);
         let status_targets_bind = Rc::clone(&bound_status_targets);
-        let tx_bind = thumb_tx.clone();
+        let tx_bind = thumb_tx;
 
         factory.connect_bind(move |_, item| {
             let Some(list_item) = item.downcast_ref::<gtk::ListItem>() else {
@@ -209,7 +240,6 @@ impl IrisGridView {
             };
 
             let asset_id = photo_obj.asset_id() as usize;
-            active_bind.borrow_mut().insert(asset_id, photo_obj.clone());
 
             let Some(overlay) = card.first_child().and_downcast::<gtk::Overlay>() else {
                 return;
@@ -242,6 +272,11 @@ impl IrisGridView {
                 return;
             };
 
+            let key = list_item.as_ptr() as usize;
+            pictures_bind
+                .borrow_mut()
+                .insert(key, (asset_id, picture.clone()));
+
             stem_lbl.set_text(&photo_obj.stem());
             if let Some(asset) = photo_obj.asset() {
                 apply_kind_badge(&kind_badge, asset.kind);
@@ -249,7 +284,6 @@ impl IrisGridView {
                 apply_kind_badge(&kind_badge, AssetKind::RawOnly);
             }
 
-            let key = list_item.as_ptr() as usize;
             let status_cell_opt = status_targets_bind.borrow().get(&key).cloned();
 
             let refresh_visuals = {
@@ -294,45 +328,40 @@ impl IrisGridView {
             );
 
             let cancel = Arc::new(AtomicBool::new(false));
-            if let Some(tex) = photo_obj.thumbnail() {
-                picture.set_paintable(Some(&tex));
-            } else if let Some(cached) =
-                cache_bind.peek_or_scale_thumbnail(asset_id, SHARED_THUMB_DECODE_EDGE)
+            let current_epoch = pool_bind.current_folder_epoch();
+            if pending_epoch_bind.get() != current_epoch {
+                pending_epoch_bind.set(current_epoch);
+                pending_bind.borrow_mut().clear();
+            }
+
+            if let Some(cached) = pool_bind
+                .cache()
+                .peek_or_scale_thumbnail(asset_id, SHARED_THUMB_DECODE_EDGE)
             {
-                let tex = texture_from_decoded(&cached);
-                photo_obj.set_thumbnail(&tex);
-                picture.set_paintable(Some(&tex));
+                if let Some(tex) = texture_from_decoded(&cached) {
+                    picture.set_paintable(Some(&tex));
+                } else {
+                    picture.set_paintable(gdk::Paintable::NONE);
+                }
             } else {
                 picture.set_paintable(gdk::Paintable::NONE);
-                if pending_bind.borrow_mut().insert(asset_id) {
+                let should_enqueue = pending_bind.borrow_mut().insert(asset_id);
+                if should_enqueue {
                     if let Some(asset) = photo_obj.asset() {
-                        let tx = tx_bind.clone();
-                        let cancel_bg = Arc::clone(&cancel);
-                        rayon::spawn(move || {
-                            if cancel_bg.load(Ordering::Relaxed) {
-                                let _ = tx.send_blocking(ThumbMsg {
-                                    asset_id,
-                                    decoded: None,
-                                });
-                                return;
-                            }
-                            let decoded = decode_thumbnail_cancellable(
-                                &asset,
-                                SHARED_THUMB_DECODE_EDGE,
-                                &|| cancel_bg.load(Ordering::Relaxed),
-                            )
-                            .ok()
-                            .map(Arc::new);
-                            let _ = tx.send_blocking(ThumbMsg { asset_id, decoded });
-                        });
+                        pool_bind.enqueue(
+                            asset,
+                            SHARED_THUMB_DECODE_EDGE,
+                            current_epoch,
+                            Arc::clone(&cancel),
+                            tx_bind.clone(),
+                        );
                     } else {
                         pending_bind.borrow_mut().remove(&asset_id);
                     }
                 }
             }
 
-            // Reactive bindings cleaned up on unbind
-            let make_visual_cb = |po: &PhotoObject| {
+            let make_visual_cb = || {
                 let c = card.clone();
                 let pic = picture.clone();
                 let pill = status_pill.clone();
@@ -341,7 +370,6 @@ impl IrisGridView {
                 let tsp = target_spin.clone();
                 let sl = stars_lbl.clone();
                 let cell = status_cell_opt.clone();
-                let _ = po;
                 move |p: &PhotoObject, _: &glib::ParamSpec| {
                     let backed =
                         TargetSyncState::from_u8(p.target_sync_state()) == TargetSyncState::Copied;
@@ -363,24 +391,17 @@ impl IrisGridView {
                 }
             };
 
-            let h1 = photo_obj.connect_notify_local(Some("rating"), make_visual_cb(&photo_obj));
-            let h2 = photo_obj.connect_notify_local(Some("pick-flag"), make_visual_cb(&photo_obj));
-            let h3 = photo_obj
-                .connect_notify_local(Some("target-sync-state"), make_visual_cb(&photo_obj));
-
-            let pic_c3 = picture.clone();
-            let h4 = photo_obj.connect_notify_local(Some("thumbnail"), move |po, _| {
-                if let Some(tex) = po.thumbnail() {
-                    pic_c3.set_paintable(Some(&tex));
-                }
-            });
+            let h1 = photo_obj.connect_notify_local(Some("rating"), make_visual_cb());
+            let h2 = photo_obj.connect_notify_local(Some("pick-flag"), make_visual_cb());
+            let h3 = photo_obj.connect_notify_local(Some("target-sync-state"), make_visual_cb());
 
             handlers_bind
                 .borrow_mut()
-                .insert(key, (photo_obj, vec![h1, h2, h3, h4], cancel));
+                .insert(key, (photo_obj, vec![h1, h2, h3], cancel));
         });
 
-        let active_unbind = Rc::clone(&active_objects);
+        let pictures_unbind = Rc::clone(&active_pictures);
+        let pending_unbind = Rc::clone(&pending_ids);
         let handlers_unbind = Rc::clone(&handlers);
         let status_targets_unbind = Rc::clone(&bound_status_targets);
         factory.connect_unbind(move |_, item| {
@@ -391,18 +412,14 @@ impl IrisGridView {
             if let Some(cell) = status_targets_unbind.borrow().get(&key) {
                 cell.set((0, false));
             }
+            if let Some((asset_id, picture)) = pictures_unbind.borrow_mut().remove(&key) {
+                picture.set_paintable(gdk::Paintable::NONE);
+                pending_unbind.borrow_mut().remove(&asset_id);
+            }
             if let Some((po, ids, cancel)) = handlers_unbind.borrow_mut().remove(&key) {
                 cancel.store(true, Ordering::Relaxed);
                 for id in ids {
                     po.disconnect(id);
-                }
-                active_unbind.borrow_mut().remove(&(po.asset_id() as usize));
-            }
-            if let Some(card) = list_item.child().and_downcast::<gtk::Box>() {
-                if let Some(overlay) = card.first_child().and_downcast::<gtk::Overlay>() {
-                    if let Some(picture) = overlay.child().and_downcast::<gtk::Picture>() {
-                        picture.set_paintable(gdk::Paintable::NONE);
-                    }
                 }
             }
         });
@@ -556,15 +573,29 @@ pub fn apply_culling_visuals(w: CardStatusWidgets<'_>, photo_obj: &PhotoObject) 
     }
 }
 
-pub fn texture_from_decoded(decoded: &DecodedImage) -> gdk::Texture {
-    let stride = (decoded.width as usize) * 4;
-    let bytes = glib::Bytes::from(&*decoded.rgba_bytes);
-    gdk::MemoryTexture::new(
-        decoded.width as i32,
-        decoded.height as i32,
-        gdk::MemoryFormat::R8g8b8a8,
-        &bytes,
-        stride,
+/// Builds a `gdk::Texture` zero-copy from `decoded`, returning `None` if dimensions or byte size are invalid.
+pub fn texture_from_decoded(decoded: &DecodedImage) -> Option<gdk::Texture> {
+    if decoded.width == 0
+        || decoded.height == 0
+        || decoded.width > i32::MAX as u32
+        || decoded.height > i32::MAX as u32
+    {
+        return None;
+    }
+    let stride = (decoded.width as usize).checked_mul(4)?;
+    let required = stride.checked_mul(decoded.height as usize)?;
+    if decoded.rgba_bytes.len() < required {
+        return None;
+    }
+    let bytes = glib::Bytes::from_owned(ArcRgbaBytes(Arc::clone(&decoded.rgba_bytes)));
+    Some(
+        gdk::MemoryTexture::new(
+            decoded.width as i32,
+            decoded.height as i32,
+            gdk::MemoryFormat::R8g8b8a8,
+            &bytes,
+            stride,
+        )
+        .upcast(),
     )
-    .upcast()
 }

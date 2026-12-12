@@ -3,9 +3,12 @@
     windows_subsystem = "windows"
 )]
 
+use std::backtrace::Backtrace;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 
@@ -29,7 +32,81 @@ struct Cli {
     paths: Vec<PathBuf>,
 }
 
+const MAX_CRASH_LOG_BYTES: u64 = 256 * 1024;
+
+fn iris_cache_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|p| PathBuf::from(p).join("iris"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(xdg).join("iris"));
+        }
+        std::env::var_os("HOME")
+            .filter(|s| !s.is_empty())
+            .map(|h| PathBuf::from(h).join(".cache").join("iris"))
+    }
+}
+
+fn write_crash_log_entry(path: &Path, entry: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() >= MAX_CRASH_LOG_BYTES {
+            let prev = path.with_extension("log.prev");
+            let _ = fs::rename(path, prev);
+        }
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(entry.as_bytes());
+        let _ = file.flush();
+    }
+}
+
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_string();
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        let bt = Backtrace::force_capture();
+        let entry = format!(
+            "=== IRIS PANIC ts={ts} version={} thread={thread} location={location} ===\nmessage: {payload}\nbacktrace:\n{bt}\n",
+            env!("CARGO_PKG_VERSION")
+        );
+
+        if let Some(cache_dir) = iris_cache_dir() {
+            write_crash_log_entry(&cache_dir.join("crash.log"), &entry);
+        }
+        eprintln!("{entry}");
+        default_hook(info);
+    }));
+}
+
 fn main() -> ExitCode {
+    install_panic_hook();
+
     #[cfg(target_os = "windows")]
     attach_parent_console_if_cli();
 
@@ -156,4 +233,29 @@ fn run_bench(dir: &Path) -> ExitCode {
     );
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_crash_log_entry_creates_and_rotates_large_logs() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("iris_crash_log_{nanos}"));
+        let log_path = dir.join("crash.log");
+
+        let filler = "x".repeat(MAX_CRASH_LOG_BYTES as usize + 64);
+        write_crash_log_entry(&log_path, &filler);
+        write_crash_log_entry(&log_path, "second crash line\n");
+
+        assert!(log_path.with_extension("log.prev").exists());
+        let current = fs::read_to_string(&log_path).expect("read rotated log");
+        assert_eq!(current, "second crash line\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

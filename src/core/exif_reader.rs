@@ -201,8 +201,7 @@ fn detect_icc_from_jpeg_bytes(bytes: &[u8]) -> Option<String> {
         // APP2 marker
         if marker == 0xE2 {
             let payload = &bytes[pos + 2..pos + seg_len];
-            if payload.starts_with(b"ICC_PROFILE\0") {
-                let icc_data = &payload[12..];
+            if let Some(icc_data) = payload.strip_prefix(b"ICC_PROFILE\0") {
                 if contains_ascii_ci(icc_data, b"Display P3")
                     || contains_ascii_ci(icc_data, b"DCI-P3")
                 {

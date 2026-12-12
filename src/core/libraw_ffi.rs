@@ -180,8 +180,11 @@ impl LibRawProcessedMem {
     pub fn data(&self) -> &[u8] {
         unsafe {
             let img = self.ptr.as_ref();
-            let len = img.data_size as usize;
-            std::slice::from_raw_parts(img.data.as_ptr(), len)
+            let raw_len = img.data_size as usize;
+            if raw_len == 0 || raw_len > isize::MAX as usize {
+                return &[];
+            }
+            std::slice::from_raw_parts(img.data.as_ptr(), raw_len)
         }
     }
 }
@@ -208,6 +211,14 @@ fn check_rc(rc: c_int, op: &str) -> IrisResult<()> {
 /// Extracts the embedded JPEG preview if its long edge is `>= 800 px`;
 /// otherwise performs a fast half-size demosaic with camera white balance.
 pub fn extract_preview_or_fallback(path: &Path) -> IrisResult<LibRawImageOutput> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() == 0 {
+        return Err(IrisError::Decode(format!(
+            "Empty RAW file (0 bytes): {}",
+            path.display()
+        )));
+    }
+
     let mut handle = LibRawHandle::new()?;
     handle.open_file(path)?;
 
@@ -215,9 +226,11 @@ pub fn extract_preview_or_fallback(path: &Path) -> IrisResult<LibRawImageOutput>
         if let Ok(thumb) = handle.make_mem_thumb() {
             if thumb.format() == LibRaw_image_formats::LIBRAW_IMAGE_JPEG {
                 let bytes = thumb.data().to_vec();
-                if let Some((w, h)) = probe_jpeg_dimensions(&bytes) {
-                    if w.max(h) >= MIN_THUMB_LONG_EDGE {
-                        return Ok(LibRawImageOutput::Jpeg(bytes));
+                if bytes.len() >= 4 {
+                    if let Some((w, h)) = probe_jpeg_dimensions(&bytes) {
+                        if w > 0 && h > 0 && w.max(h) >= MIN_THUMB_LONG_EDGE {
+                            return Ok(LibRawImageOutput::Jpeg(bytes));
+                        }
                     }
                 }
             }
@@ -228,24 +241,37 @@ pub fn extract_preview_or_fallback(path: &Path) -> IrisResult<LibRawImageOutput>
     handle.unpack()?;
     handle.process_half_size_camera_wb()?;
     let mem_img = handle.make_mem_image()?;
+    let w = mem_img.width();
+    let h = mem_img.height();
+    let expected_rgb_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| IrisError::LibRaw {
+            code: -3,
+            message: format!("Processed dimensions overflow: {w}x{h}"),
+        })?;
     if mem_img.format() != LibRaw_image_formats::LIBRAW_IMAGE_BITMAP
         || mem_img.colors() != 3
         || mem_img.bits() != 8
+        || w == 0
+        || h == 0
+        || mem_img.data().len() < expected_rgb_len
     {
         return Err(IrisError::LibRaw {
             code: -2,
             message: format!(
-                "Unexpected processed image format: colors={}, bits={}",
+                "Unexpected processed image format: {w}x{h}, colors={}, bits={}, bytes={}",
                 mem_img.colors(),
-                mem_img.bits()
+                mem_img.bits(),
+                mem_img.data().len()
             ),
         });
     }
 
     Ok(LibRawImageOutput::Rgb8 {
-        width: mem_img.width(),
-        height: mem_img.height(),
-        data: mem_img.data().to_vec(),
+        width: w,
+        height: h,
+        data: mem_img.data()[..expected_rgb_len].to_vec(),
     })
 }
 

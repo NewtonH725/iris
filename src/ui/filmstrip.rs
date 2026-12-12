@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,20 +8,19 @@ use gtk4 as gtk;
 use gtk4::prelude::*;
 use gtk4::{gdk, glib};
 
-use crate::core::cache::ImageCache;
-use crate::core::decoder::{decode_thumbnail_cancellable, SHARED_THUMB_DECODE_EDGE};
-use crate::core::types::{AssetKind, DecodedImage};
+use crate::core::decoder::SHARED_THUMB_DECODE_EDGE;
+use crate::core::thumb_pool::{ThumbResult, ThumbnailWorkerPool};
+use crate::core::types::AssetKind;
 use crate::ui::exif_panel::apply_kind_badge;
 use crate::ui::grid_view::{apply_culling_visuals, texture_from_decoded, CardStatusWidgets};
 use crate::ui::photo_object::PhotoObject;
 
+const THUMB_CHANNEL_CAP: usize = 256;
+const MAX_RX_BATCH_PER_TICK: usize = 16;
+
 type HandlerMap =
     Rc<RefCell<HashMap<usize, (PhotoObject, Vec<glib::SignalHandlerId>, Arc<AtomicBool>)>>>;
-
-struct FilmstripThumbMsg {
-    asset_id: usize,
-    decoded: Option<Arc<DecodedImage>>,
-}
+type ActivePicturesMap = Rc<RefCell<HashMap<usize, (usize, gtk::Picture)>>>;
 
 /// Collapsible bottom filmstrip (`gtk::Revealer` + horizontal `gtk::ListView`).
 pub struct IrisFilmstrip {
@@ -30,28 +29,54 @@ pub struct IrisFilmstrip {
 }
 
 impl IrisFilmstrip {
-    pub fn new(selection: &gtk::SingleSelection, cache: Arc<ImageCache>) -> Self {
-        let active_objects: Rc<RefCell<HashMap<usize, PhotoObject>>> =
-            Rc::new(RefCell::new(HashMap::new()));
+    pub fn new(selection: &gtk::SingleSelection, thumb_pool: Arc<ThumbnailWorkerPool>) -> Self {
+        let active_pictures: ActivePicturesMap = Rc::new(RefCell::new(HashMap::new()));
         let pending_ids: Rc<RefCell<HashSet<usize>>> = Rc::new(RefCell::new(HashSet::new()));
+        let pending_epoch = Rc::new(Cell::new(thumb_pool.current_folder_epoch()));
         let handlers: HandlerMap = Rc::new(RefCell::new(HashMap::new()));
 
-        let (tx, rx) = async_channel::unbounded::<FilmstripThumbMsg>();
-        let active_rx = Rc::clone(&active_objects);
+        let (tx, rx) = async_channel::bounded::<ThumbResult>(THUMB_CHANNEL_CAP);
+        let pictures_rx = Rc::clone(&active_pictures);
         let pending_rx = Rc::clone(&pending_ids);
-        let cache_rx = Arc::clone(&cache);
+        let pending_epoch_rx = Rc::clone(&pending_epoch);
+        let pool_rx = Arc::clone(&thumb_pool);
 
         glib::spawn_future_local(async move {
-            while let Ok(msg) = rx.recv().await {
-                pending_rx.borrow_mut().remove(&msg.asset_id);
-                if let Some(decoded) = msg.decoded {
-                    cache_rx.insert_thumbnail(
-                        msg.asset_id,
-                        SHARED_THUMB_DECODE_EDGE,
-                        Arc::clone(&decoded),
-                    );
-                    if let Some(po) = active_rx.borrow().get(&msg.asset_id) {
-                        po.set_thumbnail(texture_from_decoded(&decoded));
+            let apply_msg = |msg: ThumbResult| {
+                let current_epoch = pool_rx.current_folder_epoch();
+                if pending_epoch_rx.get() != current_epoch {
+                    pending_epoch_rx.set(current_epoch);
+                    pending_rx.borrow_mut().clear();
+                } else {
+                    pending_rx.borrow_mut().remove(&msg.asset_id);
+                }
+
+                if msg.epoch != current_epoch {
+                    return;
+                }
+                let Some(decoded) = msg.decoded else {
+                    return;
+                };
+                let Some(tex) = texture_from_decoded(&decoded) else {
+                    return;
+                };
+                let bound: Vec<gtk::Picture> = pictures_rx
+                    .borrow()
+                    .values()
+                    .filter(|(id, _)| *id == msg.asset_id)
+                    .map(|(_, pic)| pic.clone())
+                    .collect();
+                for pic in bound {
+                    pic.set_paintable(Some(&tex));
+                }
+            };
+
+            while let Ok(first) = rx.recv().await {
+                apply_msg(first);
+                for _ in 1..MAX_RX_BATCH_PER_TICK {
+                    match rx.try_recv() {
+                        Ok(msg) => apply_msg(msg),
+                        Err(_) => break,
                     }
                 }
             }
@@ -120,11 +145,12 @@ impl IrisFilmstrip {
             list_item.set_child(Some(&card));
         });
 
-        let cache_bind = Arc::clone(&cache);
-        let active_bind = Rc::clone(&active_objects);
+        let pool_bind = Arc::clone(&thumb_pool);
+        let pictures_bind = Rc::clone(&active_pictures);
         let pending_bind = Rc::clone(&pending_ids);
+        let pending_epoch_bind = Rc::clone(&pending_epoch);
         let handlers_bind = Rc::clone(&handlers);
-        let tx_bind = tx.clone();
+        let tx_bind = tx;
 
         factory.connect_bind(move |_, item| {
             let Some(list_item) = item.downcast_ref::<gtk::ListItem>() else {
@@ -138,7 +164,6 @@ impl IrisFilmstrip {
             };
 
             let asset_id = po.asset_id() as usize;
-            active_bind.borrow_mut().insert(asset_id, po.clone());
 
             let Some(overlay) = card.first_child().and_downcast::<gtk::Overlay>() else {
                 return;
@@ -165,6 +190,11 @@ impl IrisFilmstrip {
                 return;
             };
 
+            let key = list_item.as_ptr() as usize;
+            pictures_bind
+                .borrow_mut()
+                .insert(key, (asset_id, picture.clone()));
+
             if let Some(asset) = po.asset() {
                 apply_kind_badge(&kind_badge, asset.kind);
             } else {
@@ -184,37 +214,33 @@ impl IrisFilmstrip {
             );
 
             let cancel = Arc::new(AtomicBool::new(false));
-            if let Some(tex) = po.thumbnail() {
-                picture.set_paintable(Some(&tex));
-            } else if let Some(cached) =
-                cache_bind.peek_or_scale_thumbnail(asset_id, SHARED_THUMB_DECODE_EDGE)
+            let current_epoch = pool_bind.current_folder_epoch();
+            if pending_epoch_bind.get() != current_epoch {
+                pending_epoch_bind.set(current_epoch);
+                pending_bind.borrow_mut().clear();
+            }
+
+            if let Some(cached) = pool_bind
+                .cache()
+                .peek_or_scale_thumbnail(asset_id, SHARED_THUMB_DECODE_EDGE)
             {
-                let tex = texture_from_decoded(&cached);
-                po.set_thumbnail(&tex);
-                picture.set_paintable(Some(&tex));
+                if let Some(tex) = texture_from_decoded(&cached) {
+                    picture.set_paintable(Some(&tex));
+                } else {
+                    picture.set_paintable(gdk::Paintable::NONE);
+                }
             } else {
                 picture.set_paintable(gdk::Paintable::NONE);
-                if pending_bind.borrow_mut().insert(asset_id) {
+                let should_enqueue = pending_bind.borrow_mut().insert(asset_id);
+                if should_enqueue {
                     if let Some(asset) = po.asset() {
-                        let tx = tx_bind.clone();
-                        let cancel_bg = Arc::clone(&cancel);
-                        rayon::spawn(move || {
-                            if cancel_bg.load(Ordering::Relaxed) {
-                                let _ = tx.send_blocking(FilmstripThumbMsg {
-                                    asset_id,
-                                    decoded: None,
-                                });
-                                return;
-                            }
-                            let decoded = decode_thumbnail_cancellable(
-                                &asset,
-                                SHARED_THUMB_DECODE_EDGE,
-                                &|| cancel_bg.load(Ordering::Relaxed),
-                            )
-                            .ok()
-                            .map(Arc::new);
-                            let _ = tx.send_blocking(FilmstripThumbMsg { asset_id, decoded });
-                        });
+                        pool_bind.enqueue(
+                            asset,
+                            SHARED_THUMB_DECODE_EDGE,
+                            current_epoch,
+                            Arc::clone(&cancel),
+                            tx_bind.clone(),
+                        );
                     } else {
                         pending_bind.borrow_mut().remove(&asset_id);
                     }
@@ -249,38 +275,27 @@ impl IrisFilmstrip {
             let h2 = po.connect_notify_local(Some("pick-flag"), make_visual_cb());
             let h3 = po.connect_notify_local(Some("target-sync-state"), make_visual_cb());
 
-            let pic_c3 = picture.clone();
-            let h4 = po.connect_notify_local(Some("thumbnail"), move |p, _| {
-                if let Some(tex) = p.thumbnail() {
-                    pic_c3.set_paintable(Some(&tex));
-                }
-            });
-
-            let key = list_item.as_ptr() as usize;
             handlers_bind
                 .borrow_mut()
-                .insert(key, (po, vec![h1, h2, h3, h4], cancel));
+                .insert(key, (po, vec![h1, h2, h3], cancel));
         });
 
-        let active_unbind = Rc::clone(&active_objects);
+        let pictures_unbind = Rc::clone(&active_pictures);
+        let pending_unbind = Rc::clone(&pending_ids);
         let handlers_unbind = Rc::clone(&handlers);
         factory.connect_unbind(move |_, item| {
             let Some(list_item) = item.downcast_ref::<gtk::ListItem>() else {
                 return;
             };
             let key = list_item.as_ptr() as usize;
+            if let Some((asset_id, picture)) = pictures_unbind.borrow_mut().remove(&key) {
+                picture.set_paintable(gdk::Paintable::NONE);
+                pending_unbind.borrow_mut().remove(&asset_id);
+            }
             if let Some((po, ids, cancel)) = handlers_unbind.borrow_mut().remove(&key) {
                 cancel.store(true, Ordering::Relaxed);
                 for id in ids {
                     po.disconnect(id);
-                }
-                active_unbind.borrow_mut().remove(&(po.asset_id() as usize));
-            }
-            if let Some(card) = list_item.child().and_downcast::<gtk::Box>() {
-                if let Some(overlay) = card.first_child().and_downcast::<gtk::Overlay>() {
-                    if let Some(picture) = overlay.child().and_downcast::<gtk::Picture>() {
-                        picture.set_paintable(gdk::Paintable::NONE);
-                    }
                 }
             }
         });
@@ -301,7 +316,6 @@ impl IrisFilmstrip {
             .transition_type(gtk::RevealerTransitionType::SlideUp)
             .transition_duration(180)
             .reveal_child(false)
-            .valign(gtk::Align::End)
             .child(&scrolled)
             .build();
 
@@ -315,12 +329,12 @@ impl IrisFilmstrip {
         &self.revealer
     }
 
-    pub fn set_revealed(&self, revealed: bool) {
-        self.revealer.set_reveal_child(revealed);
-    }
-
     pub fn is_revealed(&self) -> bool {
         self.revealer.reveals_child()
+    }
+
+    pub fn set_revealed(&self, revealed: bool) {
+        self.revealer.set_reveal_child(revealed);
     }
 
     pub fn scroll_to_index(&self, idx: u32) {

@@ -1,6 +1,6 @@
 [package]
 name = "iris"
-version = "1.6.0"
+version = "1.6.1"
 edition = "2021"
 description = "Fast native RAW photo viewer and culling tool for Linux and Windows"
 repository = "https://github.com/NewtonH725/iris"

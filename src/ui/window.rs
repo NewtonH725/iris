@@ -25,6 +25,7 @@ use crate::core::scanner::{
 };
 use crate::core::sync_queue::{IoSyncQueue, SyncQueueEvent};
 use crate::core::target_matcher::{list_target_entries, match_assets_against_target};
+use crate::core::thumb_pool::ThumbnailWorkerPool;
 use crate::core::types::{
     CullingMetadata, DecodedImage, IrisError, IrisResult, PhotoAsset, PickFlag, TargetAssetStatus,
     TargetFileRef, TargetSyncState,
@@ -179,10 +180,12 @@ struct WindowState {
     filter_counts: FilterCounts,
     undo: UndoManager,
     cache: Arc<ImageCache>,
+    thumb_pool: Arc<ThumbnailWorkerPool>,
     decode_tx: async_channel::Sender<DecodeMsg>,
     extended_tx: async_channel::Sender<ExtendedMetaMsg>,
     io_queue: Option<IoSyncQueue>,
     user_modified_asset_ids: HashSet<usize>,
+    open_folder_epoch: u64,
     xmp_hydration_epoch: u64,
     target_scan_epoch: u64,
     pending_direct_copy_asset_id: Option<usize>,
@@ -251,6 +254,8 @@ impl Default for WindowState {
         let filter = gtk::CustomFilter::new(|_| true);
         let filter_model = gtk::FilterListModel::new(Some(store.clone()), Some(filter.clone()));
         let selection = gtk::SingleSelection::new(Some(filter_model.clone()));
+        let cache = Arc::new(ImageCache::with_defaults());
+        let thumb_pool = Arc::new(ThumbnailWorkerPool::new(Arc::clone(&cache)));
         let (decode_tx, _) = async_channel::unbounded();
         let (extended_tx, _) = async_channel::unbounded();
         Self {
@@ -266,11 +271,13 @@ impl Default for WindowState {
             filter_mode: FilterMode::All,
             filter_counts: FilterCounts::default(),
             undo: UndoManager::new(),
-            cache: Arc::new(ImageCache::with_defaults()),
+            cache,
+            thumb_pool,
             decode_tx,
             extended_tx,
             io_queue: None,
             user_modified_asset_ids: HashSet::new(),
+            open_folder_epoch: 0,
             xmp_hydration_epoch: 0,
             target_scan_epoch: 0,
             pending_direct_copy_asset_id: None,
@@ -397,7 +404,11 @@ impl IrisWindow {
 
     /// Scans a file or directory (recursively) and populates the shared reactive `ListStore`.
     pub fn open_path(&self, path: PathBuf) {
-        let selected_target_dir = self.imp().state.borrow().selected_target_dir.clone();
+        let (selected_target_dir, open_epoch) = {
+            let mut st = self.imp().state.borrow_mut();
+            st.open_folder_epoch = st.open_folder_epoch.wrapping_add(1);
+            (st.selected_target_dir.clone(), st.open_folder_epoch)
+        };
         let excluded_target_dir = if path.is_dir() {
             resolve_configured_target_dir(Some(&path), selected_target_dir.as_deref())
         } else {
@@ -421,6 +432,9 @@ impl IrisWindow {
             };
             match rx.recv().await {
                 Ok(Ok(scan)) => {
+                    if win.imp().state.borrow().open_folder_epoch != open_epoch {
+                        return;
+                    }
                     if scan.assets.is_empty() {
                         win.show_toast(
                             "Nessuna foto RAW o JPG trovata nella cartella o nelle sottocartelle.",
@@ -445,7 +459,9 @@ impl IrisWindow {
                         st.folder = Some(scan.directory);
                         st.filter_counts = counts;
                         st.undo.clear();
+                        st.thumb_pool.advance_folder_epoch();
                         st.cache.clear();
+                        let _ = st.cache.advance_epoch();
                         st.active_decode_asset_id = None;
                         (
                             st.store.clone(),
@@ -456,8 +472,8 @@ impl IrisWindow {
                         )
                     };
 
-                    store.remove_all();
-                    store.extend_from_slice(&objects);
+                    // Atomic splice emits a single items-changed notification instead of two resets.
+                    store.splice(0, store.n_items(), &objects);
                     win.refresh_filter_menu_counts();
 
                     if let Some(st_widget) = stack {
@@ -478,7 +494,9 @@ impl IrisWindow {
                     win.refresh_target_backup_statuses();
                 }
                 Ok(Err(e)) => {
-                    win.show_toast(&format!("Impossibile aprire il percorso: {e}"));
+                    if win.imp().state.borrow().open_folder_epoch == open_epoch {
+                        win.show_toast(&format!("Impossibile aprire il percorso: {e}"));
+                    }
                 }
                 Err(_) => {}
             }
@@ -554,7 +572,7 @@ impl IrisWindow {
         let (sync_tx, sync_rx) = async_channel::unbounded::<SyncQueueEvent>();
         let io_queue = IoSyncQueue::new(sync_tx);
 
-        let (selection, cache) = {
+        let (selection, thumb_pool) = {
             let mut st = self.imp().state.borrow_mut();
             st.decode_tx = decode_tx;
             st.extended_tx = extended_tx;
@@ -566,7 +584,7 @@ impl IrisWindow {
             st.auto_hide_headerbar_fullscreen = cfg.auto_hide_headerbar_fullscreen;
             st.cache
                 .set_extended_metadata_enabled(cfg.exif_panel_open && !cfg.quick_cull_mode);
-            (st.selection.clone(), Arc::clone(&st.cache))
+            (st.selection.clone(), Arc::clone(&st.thumb_pool))
         };
 
         let win_weak = self.downgrade();
@@ -648,7 +666,7 @@ impl IrisWindow {
             }
         });
 
-        let filmstrip = Rc::new(IrisFilmstrip::new(&selection, Arc::clone(&cache)));
+        let filmstrip = Rc::new(IrisFilmstrip::new(&selection, Arc::clone(&thumb_pool)));
 
         let single_overlay = gtk::Overlay::new();
         single_overlay.set_child(Some(&canvas));
@@ -780,7 +798,7 @@ impl IrisWindow {
         let win_weak_rm = self.downgrade();
         let grid_view = Rc::new(IrisGridView::new(
             &selection,
-            Arc::clone(&cache),
+            thumb_pool,
             move |pos| {
                 if let Some(win) = win_weak_act.upgrade() {
                     win.open_single_at(pos, true);
@@ -1635,15 +1653,14 @@ impl IrisWindow {
     }
 
     fn display_selected_asset(&self) {
-        let (pos, total, total_all, cache, decode_tx, filmstrip, grid_view) = {
+        let (old_timer, pos, total, total_all, cache, decode_tx, filmstrip, grid_view) = {
             let mut st = self.imp().state.borrow_mut();
-            if let Some(id) = st.spinner_timer.take() {
-                id.remove();
-            }
+            let old_timer = st.spinner_timer.take();
             let pos = st.selection.selected();
             let total = st.filter_model.n_items();
             let total_all = st.store.n_items();
             (
+                old_timer,
                 pos,
                 total,
                 total_all,
@@ -1653,40 +1670,68 @@ impl IrisWindow {
                 st.grid_view.clone(),
             )
         };
+        if let Some(id) = old_timer {
+            id.remove();
+        }
 
         if pos == gtk::INVALID_LIST_POSITION || total == 0 {
             self.hide_spinner();
-            let mut st = self.imp().state.borrow_mut();
-            st.active_decode_asset_id = None;
-            if let Some(lbl) = &st.title_label {
+            // Extract widget handles BEFORE releasing borrow_mut: `canvas.clear()`
+            // synchronously fires `on_zoom_changed`, which borrows `self.imp().state`.
+            let (
+                title_lbl,
+                counter_lbl,
+                kind_badge,
+                prev_btn,
+                next_btn,
+                zoom_pill,
+                canvas,
+                panel,
+                pill_box,
+            ) = {
+                let mut st = self.imp().state.borrow_mut();
+                st.active_decode_asset_id = None;
+                (
+                    st.title_label.clone(),
+                    st.counter_label.clone(),
+                    st.kind_badge.clone(),
+                    st.prev_btn.clone(),
+                    st.next_btn.clone(),
+                    st.zoom_pill.clone(),
+                    st.canvas.clone(),
+                    st.exif_panel.clone(),
+                    st.pill_box.clone(),
+                )
+            };
+            if let Some(lbl) = title_lbl {
                 lbl.set_text(if total_all == 0 {
                     "Iris"
                 } else {
                     "Nessuna foto per il filtro"
                 });
             }
-            if let Some(cnt) = &st.counter_label {
+            if let Some(cnt) = counter_lbl {
                 cnt.set_text(&format!("0 / {total_all}"));
             }
-            if let Some(badge) = &st.kind_badge {
+            if let Some(badge) = kind_badge {
                 badge.set_visible(false);
             }
-            if let Some(prev) = &st.prev_btn {
+            if let Some(prev) = prev_btn {
                 prev.set_visible(false);
             }
-            if let Some(next) = &st.next_btn {
+            if let Some(next) = next_btn {
                 next.set_visible(false);
             }
-            if let Some(zp) = &st.zoom_pill {
+            if let Some(zp) = zoom_pill {
                 zp.set_visible(false);
             }
-            if let Some(canvas) = &st.canvas {
+            if let Some(canvas) = canvas {
                 canvas.clear();
             }
-            if let Some(panel) = &st.exif_panel {
+            if let Some(panel) = panel {
                 panel.clear();
             }
-            if let Some(pb) = &st.pill_box {
+            if let Some(pb) = pill_box {
                 pb.set_visible(false);
             }
             return;
@@ -3226,23 +3271,34 @@ impl IrisWindow {
     }
 
     fn hide_spinner(&self) {
-        let mut st = self.imp().state.borrow_mut();
-        if let Some(id) = st.spinner_timer.take() {
+        let (timer, sp, bx) = {
+            let mut st = self.imp().state.borrow_mut();
+            (
+                st.spinner_timer.take(),
+                st.spinner.clone(),
+                st.spinner_box.clone(),
+            )
+        };
+        if let Some(id) = timer {
             id.remove();
         }
-        if let Some(sp) = &st.spinner {
+        if let Some(sp) = sp {
             sp.stop();
         }
-        if let Some(bx) = &st.spinner_box {
+        if let Some(bx) = bx {
             bx.set_visible(false);
         }
     }
 
     fn set_pill_enabled(&self, enabled: bool) {
-        let mut st = self.imp().state.borrow_mut();
-        st.pill_enabled = enabled;
-        if let Some(pb) = &st.pill_box {
-            pb.set_visible(enabled && !st.quick_cull_mode && st.filter_model.n_items() > 0);
+        let (pb, visible) = {
+            let mut st = self.imp().state.borrow_mut();
+            st.pill_enabled = enabled;
+            let visible = enabled && !st.quick_cull_mode && st.filter_model.n_items() > 0;
+            (st.pill_box.clone(), visible)
+        };
+        if let Some(pb) = pb {
+            pb.set_visible(visible);
         }
     }
 

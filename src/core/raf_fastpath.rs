@@ -7,6 +7,8 @@ use crate::core::types::{IrisError, IrisResult};
 const RAF_MAGIC: &[u8; 16] = b"FUJIFILMCCD-RAW ";
 const RAF_HEADER_LEN: usize = 92;
 const JPEG_SOI: [u8; 2] = [0xFF, 0xD8];
+/// Caps `.RAF` embedded preview reads to protect against corrupt headers or OOM.
+const MAX_RAF_EMBEDDED_JPEG_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Extracts the embedded preview JPEG from a Fujifilm `.RAF` file in O(1)
 /// by reading the 92-byte header and seeking directly to `jpeg_offset`.
@@ -40,10 +42,10 @@ pub fn extract_raf_embedded_jpeg_from_reader<R: Read + Seek>(
     let jpeg_offset = u32::from_be_bytes([header[84], header[85], header[86], header[87]]) as u64;
     let jpeg_len = u32::from_be_bytes([header[88], header[89], header[90], header[91]]) as u64;
 
-    if jpeg_len < 4 {
-        return Err(IrisError::RafFastPath(
-            "Embedded JPEG length is too small".to_string(),
-        ));
+    if !(4..=MAX_RAF_EMBEDDED_JPEG_BYTES).contains(&jpeg_len) {
+        return Err(IrisError::RafFastPath(format!(
+            "Embedded JPEG length out of bounds: {jpeg_len}"
+        )));
     }
 
     let end_offset = jpeg_offset
