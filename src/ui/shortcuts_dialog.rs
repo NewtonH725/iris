@@ -14,7 +14,8 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
     add_shortcut_row(&nav_group, "Foto precedente", "Left");
     add_shortcut_row(&nav_group, "Prima foto", "Home");
     add_shortcut_row(&nav_group, "Ultima foto", "End");
-    add_shortcut_row(&nav_group, "Apri cartella o foto", "<Control>o");
+    add_shortcut_row(&nav_group, "Apri cartella", "<Control>o");
+    add_shortcut_row(&nav_group, "Ispeziona singolo file", "<Control><Shift>o");
     page.add(&nav_group);
 
     // 2. Zoom & View

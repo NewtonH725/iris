@@ -619,29 +619,24 @@ impl IrisWindow {
         });
 
         // Empty state
-        let open_file_empty_btn = gtk::Button::builder().label("Apri foto").build();
-        open_file_empty_btn.add_css_class("suggested-action");
-        open_file_empty_btn.add_css_class("pill");
-        let win_weak = self.downgrade();
-        open_file_empty_btn.connect_clicked(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                win.show_open_dialog();
-            }
-        });
-
         let open_folder_empty_btn = gtk::Button::builder().label("Apri cartella").build();
         open_folder_empty_btn.add_css_class("pill");
-        let win_weak = self.downgrade();
-        open_folder_empty_btn.connect_clicked(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                win.show_open_folder_dialog();
-            }
-        });
+        open_folder_empty_btn.add_css_class("suggested-action");
+        open_folder_empty_btn.set_action_name(Some("win.open-folder"));
 
-        let empty_actions = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let open_file_link_btn = gtk::Button::builder()
+            .label("Ispeziona singolo file")
+            .build();
+        open_file_link_btn.add_css_class("flat");
+        open_file_link_btn.add_css_class("iris-text-link");
+        open_file_link_btn.set_halign(gtk::Align::Center);
+        open_file_link_btn.set_action_name(Some("win.open-file"));
+        open_file_link_btn.set_cursor(gdk::Cursor::from_name("pointer", None).as_ref());
+
+        let empty_actions = gtk::Box::new(gtk::Orientation::Vertical, 12);
         empty_actions.set_halign(gtk::Align::Center);
-        empty_actions.append(&open_file_empty_btn);
         empty_actions.append(&open_folder_empty_btn);
+        empty_actions.append(&open_file_link_btn);
 
         let status_page = adw::StatusPage::builder()
             .title("Iris")
@@ -834,14 +829,14 @@ impl IrisWindow {
         header_bar.set_show_end_title_buttons(true);
         header_bar.set_show_title(false);
 
-        let open_btn = gtk::Button::from_icon_name("document-open-symbolic");
-        open_btn.set_tooltip_text(Some("Apri foto o cartella (Ctrl+O)"));
-        let win_weak = self.downgrade();
-        open_btn.connect_clicked(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                win.show_open_dialog();
-            }
-        });
+        let open_icon_name = gdk::Display::default()
+            .map(|display| gtk::IconTheme::for_display(&display))
+            .filter(|theme| theme.has_icon("folder-open-symbolic"))
+            .map(|_| "folder-open-symbolic")
+            .unwrap_or("document-open-symbolic");
+        let open_btn = gtk::Button::from_icon_name(open_icon_name);
+        open_btn.set_tooltip_text(Some("Apri cartella (Ctrl+O)"));
+        open_btn.set_action_name(Some("win.open-folder"));
 
         let quick_target_label = gtk::Label::new(Some("Target…"));
         quick_target_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -1100,6 +1095,15 @@ impl IrisWindow {
         });
         self.add_action(&open_folder_action);
 
+        let open_file_action = gio::SimpleAction::new("open-file", None);
+        let win_weak = self.downgrade();
+        open_file_action.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                win.show_open_dialog();
+            }
+        });
+        self.add_action(&open_file_action);
+
         let select_folder_action = gio::SimpleAction::new("select-selected-folder", None);
         let win_weak = self.downgrade();
         select_folder_action.connect_activate(move |_, _| {
@@ -1226,7 +1230,7 @@ impl IrisWindow {
         let menu = gio::Menu::new();
 
         let files_section = gio::Menu::new();
-        files_section.append(Some("Apri cartella…"), Some("win.open-folder"));
+        files_section.append(Some("Ispeziona singolo file…"), Some("win.open-file"));
         files_section.append(
             Some("Seleziona cartella SELEZIONATE…"),
             Some("win.select-selected-folder"),
@@ -3740,14 +3744,6 @@ impl IrisWindow {
 
             if ctrl {
                 match key {
-                    gdk::Key::O | gdk::Key::o if shift => {
-                        win.show_open_folder_dialog();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::o => {
-                        win.show_open_dialog();
-                        return glib::Propagation::Stop;
-                    }
                     gdk::Key::question => {
                         show_shortcuts_dialog(win.upcast_ref::<adw::ApplicationWindow>());
                         return glib::Propagation::Stop;

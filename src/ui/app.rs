@@ -26,6 +26,8 @@ pub fn run_gui(initial_paths: Vec<PathBuf>) -> ExitCode {
         crate::core::updater::cleanup_old_update_files();
         adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
         gtk::Window::set_default_icon_name(APP_ID);
+        app.set_accels_for_action("win.open-folder", &["<Primary>o"]);
+        app.set_accels_for_action("win.open-file", &["<Primary><Shift>o"]);
         app.set_accels_for_action("win.show-guide", &["F1"]);
         ensure_dev_icon_theme();
         load_css();

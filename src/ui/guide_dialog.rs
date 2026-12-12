@@ -55,7 +55,7 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
         ],
         steps: &[
             StepItem {
-                text: "Apri una foto o un'intera cartella fotografica (oppure trascina file/cartelle nella finestra)",
+                text: "Apri una cartella fotografica o ispeziona un singolo file (oppure trascina file/cartelle nella finestra)",
                 keys: &["Ctrl+O", "Ctrl+Shift+O"],
             },
             StepItem {
@@ -261,7 +261,7 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
         callouts: &[],
         steps: &[
             StepItem {
-                text: "Apri foto / Apri cartella",
+                text: "Apri cartella / Ispeziona singolo file",
                 keys: &["Ctrl+O", "Ctrl+Shift+O"],
             },
             StepItem {

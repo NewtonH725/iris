@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "iris"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "async-channel",
  "bindgen",
