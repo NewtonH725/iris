@@ -2,7 +2,8 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::core::types::{IrisError, IrisResult};
+use crate::core::tiff_fastpath::probe_jpeg_dimensions;
+use crate::core::types::{IrisError, IrisResult, RawPreviewIndex};
 
 const RAF_MAGIC: &[u8; 16] = b"FUJIFILMCCD-RAW ";
 const RAF_HEADER_LEN: usize = 92;
@@ -18,11 +19,27 @@ pub fn extract_raf_embedded_jpeg(path: &Path) -> IrisResult<Vec<u8>> {
     extract_raf_embedded_jpeg_from_reader(&mut file, file_len)
 }
 
+/// Extracts the embedded preview JPEG along with a populated `RawPreviewIndex`
+/// for subsequent O(1) single-seek access.
+pub fn extract_raf_preview_with_index(path: &Path) -> IrisResult<(RawPreviewIndex, Vec<u8>)> {
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    extract_raf_preview_with_index_from_reader(&mut file, file_len)
+}
+
 /// Reader-based implementation for testability on synthetic buffers.
 pub fn extract_raf_embedded_jpeg_from_reader<R: Read + Seek>(
     reader: &mut R,
     file_len: u64,
 ) -> IrisResult<Vec<u8>> {
+    extract_raf_preview_with_index_from_reader(reader, file_len).map(|(_, bytes)| bytes)
+}
+
+/// Reader-based `.RAF` extraction returning both `RawPreviewIndex` and JPEG bytes.
+pub fn extract_raf_preview_with_index_from_reader<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+) -> IrisResult<(RawPreviewIndex, Vec<u8>)> {
     if file_len < RAF_HEADER_LEN as u64 {
         return Err(IrisError::RafFastPath(
             "File too small for RAF header".to_string(),
@@ -71,7 +88,28 @@ pub fn extract_raf_embedded_jpeg_from_reader<R: Read + Seek>(
         ));
     }
 
-    Ok(jpeg_buf)
+    let len_u32 = u32::try_from(jpeg_len)
+        .map_err(|_| IrisError::RafFastPath("JPEG length exceeds u32".to_string()))?;
+
+    let (small, full) = match probe_jpeg_dimensions(&jpeg_buf) {
+        Some((w, h)) => {
+            let long_edge = w.max(h);
+            (
+                (long_edge >= 320).then_some((jpeg_offset, len_u32)),
+                (long_edge >= 800).then_some((jpeg_offset, len_u32)),
+            )
+        }
+        None => (Some((jpeg_offset, len_u32)), Some((jpeg_offset, len_u32))),
+    };
+
+    let index = RawPreviewIndex {
+        small,
+        full,
+        orientation: 1,
+        source_label: "RAF-FastPath",
+    };
+
+    Ok((index, jpeg_buf))
 }
 
 #[cfg(test)]
@@ -92,9 +130,12 @@ mod tests {
 
         let file_len = buf.len() as u64;
         let mut cursor = Cursor::new(buf);
-        let extracted =
-            extract_raf_embedded_jpeg_from_reader(&mut cursor, file_len).expect("extract");
+        let (index, extracted) =
+            extract_raf_preview_with_index_from_reader(&mut cursor, file_len).expect("extract");
         assert_eq!(extracted, fake_jpeg);
+        assert_eq!(index.source_label, "RAF-FastPath");
+        assert_eq!(index.small, Some((120, fake_jpeg.len() as u32)));
+        assert_eq!(index.full, Some((120, fake_jpeg.len() as u32)));
     }
 
     #[test]

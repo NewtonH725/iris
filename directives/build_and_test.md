@@ -45,7 +45,8 @@ Lo script esegue in sequenza e fallisce al primo errore:
 - Se `cargo` / `rustc` sono installati in `~/.cargo/bin` e non presenti nel `PATH` non interattivo, `execution/verify_build.py` aggiunge automaticamente `~/.cargo/bin` al `PATH` di esecuzione.
 - `bindgen` richiede `libclang-dev` e `libraw-dev` installati per trovare `libraw/libraw.h`.
 - La GUI richiede `gtk4 >= 4.14` (`v4_14`) e `libadwaita-1 >= 1.5` (`v1_5`); i flag CLI (`--bench`, `--check-update`, `--help`, `--version`) vengono gestiti prima di inizializzare GTK e funzionano anche in ambienti headless senza display X11/Wayland (su Windows in release il binario usa `windows_subsystem = "windows"` e aggancia la console padre via `AttachConsole(0xFFFFFFFF)` solo per questi flag).
-- I test unitari di `culling` e `xmp` creano directory temporanee in `std::env::temp_dir()` e le rimuovono al termine; il cestinamento di sistema reale non viene invocato nei test automatici per non sporcare il Cestino dell'utente.
+- I test unitari di `culling`, `xmp`, `disk_cache` e `cache` creano directory temporanee isolate in `std::env::temp_dir()` e le rimuovono al termine; il cestinamento di sistema reale e la directory cache utente (`~/.cache/iris/thumbs` / `%LOCALAPPDATA%\iris\cache\thumbs`) non vengono mai modificati nei test automatici.
+- I test di `tiff_fastpath` costruiscono container TIFF sintetici in memoria (`Cursor<Vec<u8>>`) sia Little-Endian (`II`) che Big-Endian (`MM`) con doppia preview e verifica `zune_jpeg::JpegDecoder::decode_headers`.
 
 ## Prerequisiti di Sistema (Windows 11 x86_64 — MSYS2 UCRT64)
 La build Windows utilizza esclusivamente l'ambiente **MSYS2 `UCRT64`** (mai mischiare ABI `msvc` o `mingw64`):

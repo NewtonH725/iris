@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gtk4 as gtk;
 use gtk4::prelude::*;
@@ -10,7 +11,7 @@ use gtk4::{gdk, glib};
 
 use crate::core::decoder::SHARED_THUMB_DECODE_EDGE;
 use crate::core::thumb_pool::{ThumbResult, ThumbnailWorkerPool};
-use crate::core::types::{AssetKind, DecodedImage, PickFlag, TargetSyncState};
+use crate::core::types::{AssetKind, DecodedImage, PhotoAsset, PickFlag, TargetSyncState};
 use crate::ui::exif_panel::apply_kind_badge;
 use crate::ui::photo_object::PhotoObject;
 
@@ -19,11 +20,13 @@ const MAX_CARD_SIZE: i32 = 320;
 const DEFAULT_CARD_SIZE: i32 = 210;
 const THUMB_CHANNEL_CAP: usize = 256;
 const MAX_RX_BATCH_PER_TICK: usize = 16;
+const SCROLL_RAW_DEBOUNCE_MS: u64 = 80;
 
 type HandlerMap =
     Rc<RefCell<HashMap<usize, (PhotoObject, Vec<glib::SignalHandlerId>, Arc<AtomicBool>)>>>;
 type BoundTargetMap = Rc<RefCell<HashMap<usize, Rc<Cell<(usize, bool)>>>>>;
 type ActivePicturesMap = Rc<RefCell<HashMap<usize, (usize, gtk::Picture)>>>;
+type DeferredRawQueue = Rc<RefCell<Vec<(usize, PhotoAsset, Arc<AtomicBool>, u64)>>>;
 
 struct ArcRgbaBytes(Arc<Vec<u8>>);
 
@@ -49,6 +52,13 @@ pub struct IrisGridView {
     grid_view: gtk::GridView,
     card_size: Rc<Cell<i32>>,
     cards: Rc<RefCell<Vec<glib::WeakRef<gtk::Box>>>>,
+    thumb_pool: Arc<ThumbnailWorkerPool>,
+    active_pictures: ActivePicturesMap,
+    pending_ids: Rc<RefCell<HashSet<usize>>>,
+    pending_epoch: Rc<Cell<u64>>,
+    handlers: HandlerMap,
+    deferred_raw: DeferredRawQueue,
+    thumb_tx: async_channel::Sender<ThumbResult>,
 }
 
 impl IrisGridView {
@@ -69,6 +79,10 @@ impl IrisGridView {
         let pending_epoch = Rc::new(Cell::new(thumb_pool.current_folder_epoch()));
         let handlers: HandlerMap = Rc::new(RefCell::new(HashMap::new()));
         let bound_status_targets: BoundTargetMap = Rc::new(RefCell::new(HashMap::new()));
+        let is_scrolling = Rc::new(Cell::new(false));
+        let scroll_debounce_timer: Rc<RefCell<Option<glib::SourceId>>> =
+            Rc::new(RefCell::new(None));
+        let deferred_raw: DeferredRawQueue = Rc::new(RefCell::new(Vec::new()));
         let on_remove_cb: Rc<dyn Fn(usize)> = Rc::new(on_request_remove_target);
 
         let (thumb_tx, thumb_rx) = async_channel::bounded::<ThumbResult>(THUMB_CHANNEL_CAP);
@@ -226,7 +240,9 @@ impl IrisGridView {
         let pending_epoch_bind = Rc::clone(&pending_epoch);
         let handlers_bind = Rc::clone(&handlers);
         let status_targets_bind = Rc::clone(&bound_status_targets);
-        let tx_bind = thumb_tx;
+        let is_scrolling_bind = Rc::clone(&is_scrolling);
+        let deferred_bind = Rc::clone(&deferred_raw);
+        let tx_bind = thumb_tx.clone();
 
         factory.connect_bind(move |_, item| {
             let Some(list_item) = item.downcast_ref::<gtk::ListItem>() else {
@@ -345,18 +361,32 @@ impl IrisGridView {
                 }
             } else {
                 picture.set_paintable(gdk::Paintable::NONE);
-                let should_enqueue = pending_bind.borrow_mut().insert(asset_id);
-                if should_enqueue {
-                    if let Some(asset) = photo_obj.asset() {
-                        pool_bind.enqueue(
-                            asset,
+                if let Some(asset) = photo_obj.asset() {
+                    if is_scrolling_bind.get() {
+                        // During fast scroll: serve DiskThumbnailCache immediately without decoding
+                        // RAW/JPEG files, and defer raw decode until the ~80 ms scroll pause.
+                        pool_bind.enqueue_cache_only(
+                            asset.clone(),
                             SHARED_THUMB_DECODE_EDGE,
                             current_epoch,
                             Arc::clone(&cancel),
                             tx_bind.clone(),
                         );
+                        let mut def = deferred_bind.borrow_mut();
+                        if !def.iter().any(|(id, _, _, _)| *id == asset_id) {
+                            def.push((asset_id, asset, Arc::clone(&cancel), current_epoch));
+                        }
                     } else {
-                        pending_bind.borrow_mut().remove(&asset_id);
+                        let should_enqueue = pending_bind.borrow_mut().insert(asset_id);
+                        if should_enqueue {
+                            pool_bind.enqueue(
+                                asset,
+                                SHARED_THUMB_DECODE_EDGE,
+                                current_epoch,
+                                Arc::clone(&cancel),
+                                tx_bind.clone(),
+                            );
+                        }
                     }
                 }
             }
@@ -453,11 +483,139 @@ impl IrisGridView {
         scrolled.set_vexpand(true);
         scrolled.add_css_class("iris-canvas-bg");
 
+        // Debounce new RAW decodes (~80 ms) while rapidly scrolling the viewport;
+        // RAM and DiskThumbnailCache hits still render immediately.
+        let vadj = scrolled.vadjustment();
+        let is_scrolling_adj = Rc::clone(&is_scrolling);
+        let timer_adj = Rc::clone(&scroll_debounce_timer);
+        let deferred_adj = Rc::clone(&deferred_raw);
+        let pictures_adj = Rc::clone(&active_pictures);
+        let pending_adj = Rc::clone(&pending_ids);
+        let pending_epoch_adj = Rc::clone(&pending_epoch);
+        let pool_adj = Arc::clone(&thumb_pool);
+        let tx_adj = thumb_tx.clone();
+        vadj.connect_value_changed(move |_| {
+            is_scrolling_adj.set(true);
+            if let Some(id) = timer_adj.borrow_mut().take() {
+                id.remove();
+            }
+
+            let is_scrolling_cb = Rc::clone(&is_scrolling_adj);
+            let timer_cb = Rc::clone(&timer_adj);
+            let deferred_cb = Rc::clone(&deferred_adj);
+            let pictures_cb = Rc::clone(&pictures_adj);
+            let pending_cb = Rc::clone(&pending_adj);
+            let pending_epoch_cb = Rc::clone(&pending_epoch_adj);
+            let pool_cb = Arc::clone(&pool_adj);
+            let tx_cb = tx_adj.clone();
+
+            let id = glib::timeout_add_local_once(
+                Duration::from_millis(SCROLL_RAW_DEBOUNCE_MS),
+                move || {
+                    timer_cb.borrow_mut().take();
+                    is_scrolling_cb.set(false);
+
+                    let current_epoch = pool_cb.current_folder_epoch();
+                    if pending_epoch_cb.get() != current_epoch {
+                        pending_epoch_cb.set(current_epoch);
+                        pending_cb.borrow_mut().clear();
+                    }
+
+                    let batch: Vec<_> = deferred_cb.borrow_mut().drain(..).collect();
+                    for (asset_id, asset, cancel, job_epoch) in batch {
+                        if job_epoch != current_epoch || cancel.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let unpainted_pics: Vec<gtk::Picture> = pictures_cb
+                            .borrow()
+                            .values()
+                            .filter(|(id, pic)| *id == asset_id && pic.paintable().is_none())
+                            .map(|(_, pic)| pic.clone())
+                            .collect();
+                        if unpainted_pics.is_empty() {
+                            continue;
+                        }
+
+                        if let Some(cached) = pool_cb
+                            .cache()
+                            .peek_or_scale_thumbnail(asset_id, SHARED_THUMB_DECODE_EDGE)
+                        {
+                            if let Some(tex) = texture_from_decoded(&cached) {
+                                for pic in unpainted_pics {
+                                    pic.set_paintable(Some(&tex));
+                                }
+                                continue;
+                            }
+                        }
+
+                        if pending_cb.borrow_mut().insert(asset_id) {
+                            pool_cb.enqueue(
+                                asset,
+                                SHARED_THUMB_DECODE_EDGE,
+                                current_epoch,
+                                cancel,
+                                tx_cb.clone(),
+                            );
+                        }
+                    }
+                },
+            );
+            *timer_adj.borrow_mut() = Some(id);
+        });
+
         Self {
             scrolled,
             grid_view,
             card_size,
             cards,
+            thumb_pool,
+            active_pictures,
+            pending_ids,
+            pending_epoch,
+            handlers,
+            deferred_raw,
+            thumb_tx,
+        }
+    }
+
+    /// Clears paintables on currently bound cards and re-enqueues them at the latest folder epoch.
+    pub fn reload_visible_thumbnails(&self) {
+        let current_epoch = self.thumb_pool.current_folder_epoch();
+        self.pending_epoch.set(current_epoch);
+        self.pending_ids.borrow_mut().clear();
+        self.deferred_raw.borrow_mut().clear();
+
+        let bound: Vec<(usize, usize, gtk::Picture)> = self
+            .active_pictures
+            .borrow()
+            .iter()
+            .map(|(&key, (asset_id, pic))| (key, *asset_id, pic.clone()))
+            .collect();
+
+        for (key, asset_id, pic) in bound {
+            pic.set_paintable(gdk::Paintable::NONE);
+            let job_info = self
+                .handlers
+                .borrow()
+                .get(&key)
+                .and_then(|(po, _, cancel)| {
+                    if cancel.load(Ordering::Relaxed) {
+                        None
+                    } else {
+                        po.asset().map(|a| (a, Arc::clone(cancel)))
+                    }
+                });
+            if let Some((asset, cancel)) = job_info {
+                if self.pending_ids.borrow_mut().insert(asset_id) {
+                    self.thumb_pool.enqueue(
+                        asset,
+                        SHARED_THUMB_DECODE_EDGE,
+                        current_epoch,
+                        cancel,
+                        self.thumb_tx.clone(),
+                    );
+                }
+            }
         }
     }
 

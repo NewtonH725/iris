@@ -17,6 +17,9 @@ pub enum IrisError {
     #[error("RAF fast-path error: {0}")]
     RafFastPath(String),
 
+    #[error("TIFF fast-path error: {0}")]
+    TiffFastPath(String),
+
     #[error("LibRaw error (code {code}): {message}")]
     LibRaw { code: i32, message: String },
 
@@ -297,6 +300,22 @@ impl RgbHistogram {
 
         out
     }
+}
+
+/// Requested preview resolution tier for RAW fast-path extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewTier {
+    Thumbnail,
+    Full,
+}
+
+/// Cached byte-offset index for embedded JPEG previews inside a RAW container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawPreviewIndex {
+    pub small: Option<(u64, u32)>,
+    pub full: Option<(u64, u32)>,
+    pub orientation: u16,
+    pub source_label: &'static str,
 }
 
 /// Decoded RGBA8 image ready for display or caching.

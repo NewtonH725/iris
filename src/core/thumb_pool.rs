@@ -4,7 +4,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::core::cache::ImageCache;
-use crate::core::decoder::decode_thumbnail_cancellable;
+use crate::core::decoder::decode_thumbnail_with_index;
 use crate::core::types::{DecodedImage, PhotoAsset};
 
 /// Maximum queued thumbnail requests kept in the LIFO viewport buffer.
@@ -26,6 +26,7 @@ struct ThumbRequest {
     asset: PhotoAsset,
     max_edge: u32,
     epoch: u64,
+    cache_only: bool,
     subscribers: Vec<ThumbSubscriber>,
 }
 
@@ -120,9 +121,7 @@ impl ThumbnailWorkerPool {
         let next = self.folder_epoch.fetch_add(1, Ordering::Relaxed) + 1;
         let (lock, _) = &*self.state;
         if let Ok(mut guard) = lock.lock() {
-            while let Some(evicted) = guard.stack.pop_front() {
-                evicted.notify_all(None);
-            }
+            guard.stack.clear();
         }
         next
     }
@@ -133,6 +132,31 @@ impl ThumbnailWorkerPool {
         asset: PhotoAsset,
         max_edge: u32,
         epoch: u64,
+        cancel: Arc<AtomicBool>,
+        tx: async_channel::Sender<ThumbResult>,
+    ) {
+        self.enqueue_with_mode(asset, max_edge, epoch, false, cancel, tx);
+    }
+
+    /// Enqueues a fast cache-only lookup (RAM + `DiskThumbnailCache`) without decoding RAW/JPEG
+    /// files on a miss, ideal for rapid scroll frames.
+    pub fn enqueue_cache_only(
+        &self,
+        asset: PhotoAsset,
+        max_edge: u32,
+        epoch: u64,
+        cancel: Arc<AtomicBool>,
+        tx: async_channel::Sender<ThumbResult>,
+    ) {
+        self.enqueue_with_mode(asset, max_edge, epoch, true, cancel, tx);
+    }
+
+    fn enqueue_with_mode(
+        &self,
+        asset: PhotoAsset,
+        max_edge: u32,
+        epoch: u64,
+        cache_only: bool,
         cancel: Arc<AtomicBool>,
         tx: async_channel::Sender<ThumbResult>,
     ) {
@@ -160,6 +184,9 @@ impl ThumbnailWorkerPool {
             .position(|r| r.epoch == epoch && r.asset.id == asset.id && r.max_edge == max_edge)
         {
             if let Some(mut existing) = guard.stack.remove(pos) {
+                if !cache_only {
+                    existing.cache_only = false;
+                }
                 existing.subscribers.push(ThumbSubscriber { cancel, tx });
                 guard.stack.push_back(existing);
                 cvar.notify_one();
@@ -180,6 +207,7 @@ impl ThumbnailWorkerPool {
             asset,
             max_edge,
             epoch,
+            cache_only,
             subscribers: vec![ThumbSubscriber { cancel, tx }],
         });
         cvar.notify_one();
@@ -241,19 +269,39 @@ fn worker_loop(
             continue;
         }
 
-        let decoded = decode_thumbnail_cancellable(&req.asset, req.max_edge, &|| {
-            req.all_cancelled() || folder_epoch.load(Ordering::Relaxed) != req.epoch
-        })
-        .ok()
-        .map(Arc::new);
+        if let Some(disk_cached) = cache.get_disk_thumbnail(&req.asset, req.max_edge) {
+            req.notify_all(Some(disk_cached));
+            continue;
+        }
 
-        if folder_epoch.load(Ordering::Relaxed) == req.epoch {
-            if let Some(ref img) = decoded {
-                cache.insert_thumbnail(req.asset.id, req.max_edge, Arc::clone(img));
-            }
-            req.notify_all(decoded);
-        } else {
+        if req.cache_only {
             req.notify_all(None);
+            continue;
+        }
+
+        let cached_index = cache.get_raw_index(req.asset.id);
+        let decoded =
+            decode_thumbnail_with_index(&req.asset, req.max_edge, cached_index.as_ref(), &|| {
+                req.all_cancelled() || folder_epoch.load(Ordering::Relaxed) != req.epoch
+            });
+
+        match decoded {
+            Ok((img, new_idx)) => {
+                if let Some(idx) = new_idx {
+                    cache.insert_raw_index(req.asset.id, idx);
+                }
+                if folder_epoch.load(Ordering::Relaxed) == req.epoch {
+                    let arc_img = Arc::new(img);
+                    cache.insert_thumbnail(req.asset.id, req.max_edge, Arc::clone(&arc_img));
+                    cache.save_disk_thumbnail_async(&req.asset, &arc_img, cache.current_epoch());
+                    req.notify_all(Some(arc_img));
+                } else {
+                    req.notify_all(None);
+                }
+            }
+            Err(_) => {
+                req.notify_all(None);
+            }
         }
     }
 }
@@ -318,7 +366,16 @@ mod tests {
         let scan = scan_path(&dir, SortOrder::NaturalName).expect("scan 1200 files");
         assert_eq!(scan.assets.len(), 1200);
 
-        let cache = Arc::new(ImageCache::with_defaults());
+        let disk_cache = Arc::new(crate::core::disk_cache::DiskThumbnailCache::with_dir(
+            dir.join("disk_cache"),
+            64 * 1024 * 1024,
+        ));
+        let cache = Arc::new(ImageCache::with_disk_cache(
+            16 * 1024 * 1024,
+            8 * 1024 * 1024,
+            3,
+            disk_cache,
+        ));
         let pool = ThumbnailWorkerPool::new(Arc::clone(&cache));
         let (tx, rx) = async_channel::bounded(256);
 

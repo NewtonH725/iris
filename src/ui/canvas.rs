@@ -47,6 +47,7 @@ struct CanvasState {
     texture: Option<gdk::MemoryTexture>,
     img_width: u32,
     img_height: u32,
+    is_placeholder: bool,
     zoom_mode: Option<ZoomMode>,
     hold_prev_mode: Option<ZoomMode>,
     hold_timer: Option<glib::SourceId>,
@@ -211,10 +212,22 @@ impl IrisCanvas {
 
     /// Uploads a `DecodedImage` into a GPU-backed `gdk::MemoryTexture` and resets zoom to `Fit`.
     pub fn set_image(&self, decoded: &DecodedImage) {
+        self.set_image_internal(decoded, false);
+    }
+
+    /// Uploads a fast thumbnail placeholder into a GPU-backed `gdk::MemoryTexture` in `ZoomMode::Fit`
+    /// while the full-resolution preview decodes in the background.
+    pub fn set_placeholder_image(&self, decoded: &DecodedImage) {
+        self.set_image_internal(decoded, true);
+    }
+
+    fn set_image_internal(&self, decoded: &DecodedImage, is_placeholder: bool) {
         let Some(tex) = crate::ui::grid_view::texture_from_decoded(decoded)
             .and_then(|t| t.downcast::<gdk::MemoryTexture>().ok())
         else {
-            self.clear();
+            if !is_placeholder {
+                self.clear();
+            }
             return;
         };
 
@@ -226,6 +239,7 @@ impl IrisCanvas {
             st.texture = Some(tex);
             st.img_width = decoded.width;
             st.img_height = decoded.height;
+            st.is_placeholder = is_placeholder;
             st.zoom_mode = Some(ZoomMode::Fit);
             st.hold_prev_mode = None;
             st.is_dragging = false;
@@ -233,6 +247,11 @@ impl IrisCanvas {
 
         self.notify_zoom_changed();
         self.queue_draw();
+    }
+
+    /// Returns true if the currently displayed texture is a fast thumbnail placeholder.
+    pub fn is_showing_placeholder(&self) -> bool {
+        self.imp().state.borrow().is_placeholder
     }
 
     pub fn clear(&self) {
@@ -247,6 +266,7 @@ impl IrisCanvas {
             st.texture = None;
             st.img_width = 0;
             st.img_height = 0;
+            st.is_placeholder = false;
             st.zoom_mode = Some(ZoomMode::Fit);
             st.hold_prev_mode = None;
             st.is_dragging = false;

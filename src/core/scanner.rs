@@ -54,6 +54,16 @@ pub fn scan_path(target: &Path, sort_order: SortOrder) -> IrisResult<ScanResult>
     scan_path_with_options(target, sort_order, None)
 }
 
+/// Scans a directory or a single file immediately without reading `.xmp` sidecar contents.
+/// Sets `needs_background_xmp_hydration = true` whenever any asset has an associated `.xmp`.
+pub fn scan_path_fast(
+    target: &Path,
+    sort_order: SortOrder,
+    excluded_dir: Option<&Path>,
+) -> IrisResult<ScanResult> {
+    scan_path_with_exclusions(target, sort_order, Some(0), excluded_dir)
+}
+
 /// Scans a directory (recursively) or a single file, optionally deferring XMP parsing when
 /// the scan contains more than `defer_xmp_threshold` `.xmp` sidecars so opening large sessions is instant.
 pub fn scan_path_with_options(
@@ -384,6 +394,41 @@ pub fn read_xmp_batch(assets: &[PhotoAsset]) -> Vec<(usize, CullingMetadata)> {
     }
 }
 
+/// Reads `.xmp` sidecars in parallel batches of `batch_size` using a single bounded 4-thread pool,
+/// invoking `on_batch` after each chunk so the UI can update progressively.
+pub fn read_xmp_batch_stream<F>(assets: &[PhotoAsset], batch_size: usize, mut on_batch: F)
+where
+    F: FnMut(Vec<(usize, CullingMetadata)>) -> bool,
+{
+    let with_xmp: Vec<(usize, &Path)> = assets
+        .iter()
+        .filter_map(|a| a.xmp_path.as_deref().map(|p| (a.id, p)))
+        .collect();
+    if with_xmp.is_empty() {
+        return;
+    }
+
+    let chunk_size = batch_size.max(1);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build();
+    for chunk in with_xmp.chunks(chunk_size) {
+        let batch = match pool {
+            Ok(ref p) => p.install(|| {
+                chunk
+                    .par_iter()
+                    .map(|&(id, path)| (id, read_xmp(path).unwrap_or_default()))
+                    .collect::<Vec<_>>()
+            }),
+            Err(_) => chunk
+                .iter()
+                .map(|&(id, path)| (id, read_xmp(path).unwrap_or_default()))
+                .collect::<Vec<_>>(),
+        };
+        if !on_batch(batch) {
+            break;
+        }
+    }
+}
+
 /// Natural case-insensitive comparison (`IMG_2` before `IMG_10`).
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let mut it_a = a.bytes().peekable();
@@ -693,6 +738,34 @@ mod tests {
 
         let res = scan_path(&dir, SortOrder::NaturalName).expect("scan with symlink cycle");
         assert_eq!(res.assets.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_scan_path_fast_defers_all_xmp() {
+        let dir = make_temp_dir("scan_fast");
+        fs::write(dir.join("L1000001.DNG"), b"dng").expect("write dng");
+        fs::write(
+            dir.join("L1000001.xmp"),
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+    xmp:Rating="5"/>
+ </rdf:RDF>
+</x:xmpmeta>"#,
+        )
+        .expect("write xmp");
+
+        let fast = scan_path_fast(&dir, SortOrder::NaturalName, None).expect("scan_path_fast");
+        assert!(fast.needs_background_xmp_hydration);
+        assert_eq!(fast.assets.len(), 1);
+        assert_eq!(fast.assets[0].culling, CullingMetadata::default());
+
+        let hydrated = read_xmp_batch(&fast.assets);
+        assert_eq!(hydrated.len(), 1);
+        assert_eq!(hydrated[0].1.rating, 5);
 
         let _ = fs::remove_dir_all(&dir);
     }

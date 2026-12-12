@@ -18,11 +18,11 @@ use crate::core::config::{
 };
 use crate::core::culling::{copy_to_target_dir, move_to_target_dir, UndoAction, UndoManager};
 use crate::core::decoder::{
-    decode_full_preview_with_options, populate_histogram_and_extended_exif,
+    decode_full_preview_with_index, populate_histogram_and_extended_exif,
+    scale_thumbnail_from_decoded, SHARED_THUMB_DECODE_EDGE,
 };
-use crate::core::scanner::{
-    read_xmp_batch, scan_path_with_exclusions, SortOrder, DEFAULT_DEFER_XMP_THRESHOLD,
-};
+use crate::core::disk_cache::ClearCacheStats;
+use crate::core::scanner::{read_xmp_batch_stream, scan_path_fast, SortOrder};
 use crate::core::sync_queue::{IoSyncQueue, SyncQueueEvent};
 use crate::core::target_matcher::{list_target_entries, match_assets_against_target};
 use crate::core::thumb_pool::ThumbnailWorkerPool;
@@ -157,6 +157,7 @@ impl FilterMode {
 struct DecodeMsg {
     asset_id: usize,
     epoch: u64,
+    is_placeholder: bool,
     result: IrisResult<Arc<DecodedImage>>,
 }
 
@@ -416,10 +417,9 @@ impl IrisWindow {
         };
         let (tx, rx) = async_channel::bounded::<IrisResult<crate::core::scanner::ScanResult>>(1);
         std::thread::spawn(move || {
-            let res = scan_path_with_exclusions(
+            let res = scan_path_fast(
                 &path,
                 SortOrder::NaturalName,
-                Some(DEFAULT_DEFER_XMP_THRESHOLD),
                 excluded_target_dir.as_deref(),
             );
             let _ = tx.send_blocking(res);
@@ -504,10 +504,12 @@ impl IrisWindow {
     }
 
     fn hydrate_xmp_in_background(&self, assets: Vec<PhotoAsset>, hydration_epoch: u64) {
-        let (tx, rx) = async_channel::bounded::<Vec<(usize, CullingMetadata)>>(1);
+        const XMP_BATCH_SIZE: usize = 50;
+        let (tx, rx) = async_channel::unbounded::<Vec<(usize, CullingMetadata)>>();
         std::thread::spawn(move || {
-            let loaded = read_xmp_batch(&assets);
-            let _ = tx.send_blocking(loaded);
+            read_xmp_batch_stream(&assets, XMP_BATCH_SIZE, |batch| {
+                tx.send_blocking(batch).is_ok()
+            });
         });
 
         let win_weak = self.downgrade();
@@ -515,50 +517,52 @@ impl IrisWindow {
             let Some(win) = win_weak.upgrade() else {
                 return;
             };
-            let Ok(loaded) = rx.recv().await else {
-                return;
-            };
-            if loaded.is_empty() {
-                return;
-            }
-            let (store, filter, modified_ids, current_epoch) = {
+            let (store, filter) = {
                 let st = win.imp().state.borrow();
-                (
-                    st.store.clone(),
-                    st.filter.clone(),
-                    st.user_modified_asset_ids.clone(),
-                    st.xmp_hydration_epoch,
-                )
+                (st.store.clone(), st.filter.clone())
             };
-            if current_epoch != hydration_epoch {
-                return;
-            }
 
-            let loaded_map: std::collections::HashMap<usize, CullingMetadata> =
-                loaded.into_iter().collect();
-            let mut any_changed = false;
+            let mut id_to_po: std::collections::HashMap<usize, PhotoObject> =
+                std::collections::HashMap::with_capacity(store.n_items() as usize);
             for i in 0..store.n_items() {
                 if let Some(po) = store.item(i).and_then(|o| o.downcast::<PhotoObject>().ok()) {
-                    let id = po.asset_id() as usize;
+                    id_to_po.insert(po.asset_id() as usize, po);
+                }
+            }
+
+            while let Ok(batch) = rx.recv().await {
+                if batch.is_empty() {
+                    continue;
+                }
+                let (modified_ids, current_epoch) = {
+                    let st = win.imp().state.borrow();
+                    (st.user_modified_asset_ids.clone(), st.xmp_hydration_epoch)
+                };
+                if current_epoch != hydration_epoch {
+                    return;
+                }
+
+                let mut any_changed = false;
+                for (id, meta) in batch {
                     if modified_ids.contains(&id) {
                         continue;
                     }
-                    if let Some(&meta) = loaded_map.get(&id) {
+                    if let Some(po) = id_to_po.get(&id) {
                         if po.culling() != meta {
                             po.update_culling(meta, None);
                             any_changed = true;
                         }
                     }
                 }
-            }
 
-            if any_changed {
-                let updated_counts = FilterCounts::from_store(&store);
-                win.imp().state.borrow_mut().filter_counts = updated_counts;
-                win.refresh_filter_menu_counts();
-                filter.changed(gtk::FilterChange::Different);
-                if let Some((_, po)) = win.current_photo_object() {
-                    win.update_pill_culling(&po);
+                if any_changed {
+                    let updated_counts = FilterCounts::from_store(&store);
+                    win.imp().state.borrow_mut().filter_counts = updated_counts;
+                    win.refresh_filter_menu_counts();
+                    filter.changed(gtk::FilterChange::Different);
+                    if let Some((_, po)) = win.current_photo_object() {
+                        win.update_pill_culling(&po);
+                    }
                 }
             }
         });
@@ -1191,6 +1195,15 @@ impl IrisWindow {
             }
         });
         self.add_action(&about_action);
+
+        let clear_cache_action = gio::SimpleAction::new("clear-cache", None);
+        let win_weak = self.downgrade();
+        clear_cache_action.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                win.clear_all_caches_in_background();
+            }
+        });
+        self.add_action(&clear_cache_action);
     }
 
     fn show_guide_dialog(&self) {
@@ -1227,6 +1240,10 @@ impl IrisWindow {
             Some("win.auto-hide-headerbar-fullscreen"),
         );
         menu.append_section(None, &view_section);
+
+        let maintenance_section = gio::Menu::new();
+        maintenance_section.append(Some("Pulisci cache"), Some("win.clear-cache"));
+        menu.append_section(None, &maintenance_section);
 
         let help_section = gio::Menu::new();
         help_section.append(Some("Guida"), Some("win.show-guide"));
@@ -1768,38 +1785,81 @@ impl IrisWindow {
             return;
         }
 
-        let extended_enabled = {
+        let (extended_enabled, canvas_opt) = {
             let mut st = self.imp().state.borrow_mut();
             if st.active_decode_asset_id == Some(asset.id) {
                 return;
             }
             st.active_decode_asset_id = Some(asset.id);
-            st.cache.extended_metadata_enabled()
+            (st.cache.extended_metadata_enabled(), st.canvas.clone())
         };
 
-        let epoch = cache.advance_epoch();
-        let win_weak = self.downgrade();
-        let cache_timer = Arc::clone(&cache);
-        let timer_id =
-            glib::timeout_add_local_once(Duration::from_millis(SPINNER_DELAY_MS), move || {
-                let Some(win) = win_weak.upgrade() else {
-                    return;
-                };
-                win.imp().state.borrow_mut().spinner_timer = None;
-                if cache_timer.current_epoch() == epoch {
-                    win.show_spinner();
-                }
-            });
-        self.imp().state.borrow_mut().spinner_timer = Some(timer_id);
+        // Stage 1 (RAM Thumbnail): display immediately in ZoomMode::Fit with zero flicker/spinner.
+        let ram_thumb = cache.peek_or_scale_thumbnail(asset.id, SHARED_THUMB_DECODE_EDGE);
+        if let Some(ref thumb) = ram_thumb {
+            self.hide_spinner();
+            if let Some(canvas) = canvas_opt {
+                canvas.set_placeholder_image(thumb);
+            }
+        }
 
+        let epoch = cache.advance_epoch();
+        if ram_thumb.is_none() {
+            let win_weak = self.downgrade();
+            let cache_timer = Arc::clone(&cache);
+            let timer_id =
+                glib::timeout_add_local_once(Duration::from_millis(SPINNER_DELAY_MS), move || {
+                    let Some(win) = win_weak.upgrade() else {
+                        return;
+                    };
+                    win.imp().state.borrow_mut().spinner_timer = None;
+                    if cache_timer.current_epoch() == epoch {
+                        win.show_spinner();
+                    }
+                });
+            self.imp().state.borrow_mut().spinner_timer = Some(timer_id);
+        }
+
+        let has_ram_thumb = ram_thumb.is_some();
         let asset_id = asset.id;
         let cache_for_bg = Arc::clone(&cache);
         rayon::spawn(move || {
-            let res = decode_full_preview_with_options(&asset, extended_enabled, &|| {
-                cache_for_bg.current_epoch() != epoch
-            })
-            .map(Arc::new);
-            if let Ok(ref img) = res {
+            if cache_for_bg.current_epoch() != epoch {
+                return;
+            }
+
+            // Stage 1 (DiskThumbnailCache): emit placeholder immediately (2-10 ms) if cached on disk.
+            if !has_ram_thumb {
+                if let Some(disk_thumb) =
+                    cache_for_bg.get_disk_thumbnail(&asset, SHARED_THUMB_DECODE_EDGE)
+                {
+                    if cache_for_bg.current_epoch() == epoch {
+                        let _ = decode_tx.send_blocking(DecodeMsg {
+                            asset_id,
+                            epoch,
+                            is_placeholder: true,
+                            result: Ok(disk_thumb),
+                        });
+                    }
+                }
+            }
+
+            let cached_index = cache_for_bg.get_raw_index(asset_id);
+            let res = decode_full_preview_with_index(
+                &asset,
+                extended_enabled,
+                cached_index.as_ref(),
+                &|| cache_for_bg.current_epoch() != epoch,
+            )
+            .map(|(img, new_idx)| {
+                if let Some(idx) = new_idx {
+                    cache_for_bg.insert_raw_index(asset_id, idx);
+                }
+                Arc::new(img)
+            });
+
+            let full_for_thumb = res.as_ref().ok().map(Arc::clone);
+            if let Some(ref img) = full_for_thumb {
                 if cache_for_bg.current_epoch() == epoch {
                     cache_for_bg.insert_full(asset_id, Arc::clone(img));
                 }
@@ -1807,8 +1867,34 @@ impl IrisWindow {
             let _ = decode_tx.send_blocking(DecodeMsg {
                 asset_id,
                 epoch,
+                is_placeholder: false,
                 result: res,
             });
+
+            // Warm thumbnail cache asynchronously if not yet populated.
+            if !has_ram_thumb {
+                if let Some(ref full_img) = full_for_thumb {
+                    if cache_for_bg.current_epoch() == epoch
+                        && cache_for_bg
+                            .peek_thumbnail(asset_id, SHARED_THUMB_DECODE_EDGE)
+                            .is_none()
+                    {
+                        if let Ok(thumb) =
+                            scale_thumbnail_from_decoded(full_img, SHARED_THUMB_DECODE_EDGE)
+                        {
+                            let arc_thumb = Arc::new(thumb);
+                            if cache_for_bg.current_epoch() == epoch {
+                                cache_for_bg.insert_thumbnail(
+                                    asset_id,
+                                    SHARED_THUMB_DECODE_EDGE,
+                                    Arc::clone(&arc_thumb),
+                                );
+                                cache_for_bg.save_disk_thumbnail_async(&asset, &arc_thumb, epoch);
+                            }
+                        }
+                    }
+                }
+            }
         });
     }
 
@@ -1858,6 +1944,24 @@ impl IrisWindow {
             return;
         }
 
+        if msg.is_placeholder {
+            self.hide_spinner();
+            if let Ok(thumb) = msg.result {
+                let canvas_opt = {
+                    let st = self.imp().state.borrow();
+                    if st.active_decode_asset_id == Some(asset.id) {
+                        st.canvas.clone()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(canvas) = canvas_opt {
+                    canvas.set_placeholder_image(&thumb);
+                }
+            }
+            return;
+        }
+
         self.imp().state.borrow_mut().active_decode_asset_id = None;
         self.hide_spinner();
 
@@ -1872,6 +1976,69 @@ impl IrisWindow {
                 self.show_toast(&format!("Errore decodifica {}: {e}", asset.stem));
             }
         }
+    }
+
+    fn clear_all_caches_in_background(&self) {
+        let (cache, thumb_pool) = {
+            let mut st = self.imp().state.borrow_mut();
+            st.active_decode_asset_id = None;
+            st.thumb_pool.advance_folder_epoch();
+            (Arc::clone(&st.cache), Arc::clone(&st.thumb_pool))
+        };
+        let _ = thumb_pool;
+
+        let (tx, rx) = async_channel::bounded::<IrisResult<ClearCacheStats>>(1);
+        std::thread::spawn(move || {
+            let res = cache.clear_all_caches();
+            let _ = tx.send_blocking(res);
+        });
+
+        let win_weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            match rx.recv().await {
+                Ok(Ok(stats)) => {
+                    let (grid_view, filmstrip, has_selection) = {
+                        let st = win.imp().state.borrow();
+                        let has_sel = st.selection.selected() != gtk::INVALID_LIST_POSITION
+                            && st.filter_model.n_items() > 0;
+                        (st.grid_view.clone(), st.filmstrip.clone(), has_sel)
+                    };
+                    if let Some(gv) = grid_view {
+                        gv.reload_visible_thumbnails();
+                    }
+                    if let Some(fs) = filmstrip {
+                        fs.reload_visible_thumbnails();
+                    }
+                    if has_selection {
+                        win.display_selected_asset();
+                    }
+
+                    let msg = if stats.deleted_files == 0 && stats.freed_bytes == 0 {
+                        "Cache già vuota".to_string()
+                    } else if stats.freed_bytes >= 1024 * 1024 {
+                        format!(
+                            "Cache svuotata ({:.1} MB liberati)",
+                            stats.freed_bytes as f64 / (1024.0 * 1024.0)
+                        )
+                    } else if stats.freed_bytes >= 1024 {
+                        format!(
+                            "Cache svuotata ({:.1} KB liberati)",
+                            stats.freed_bytes as f64 / 1024.0
+                        )
+                    } else {
+                        format!("Cache svuotata ({} B liberati)", stats.freed_bytes)
+                    };
+                    win.show_toast(&msg);
+                }
+                Ok(Err(e)) => {
+                    win.show_toast(&format!("Errore pulizia cache: {e}"));
+                }
+                Err(_) => {}
+            }
+        });
     }
 
     fn apply_decoded(&self, asset: &PhotoAsset, decoded: &DecodedImage) {

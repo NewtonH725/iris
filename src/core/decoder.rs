@@ -11,12 +11,16 @@ use zune_jpeg::JpegDecoder;
 use crate::core::exif_reader::{read_exif_from_jpeg_bytes, read_exif_from_path};
 use crate::core::histogram::compute_histogram;
 use crate::core::libraw_ffi::{extract_preview_or_fallback, LibRawImageOutput};
-use crate::core::raf_fastpath::extract_raf_embedded_jpeg;
+use crate::core::raf_fastpath::extract_raf_preview_with_index;
+use crate::core::tiff_fastpath::{
+    extract_tiff_preview_for_tier, is_tiff_fastpath_extension, read_preview_from_index,
+};
 use crate::core::types::{
-    AssetKind, DecodedImage, ExifInfo, IrisError, IrisResult, PhotoAsset, RgbHistogram,
+    AssetKind, DecodedImage, ExifInfo, IrisError, IrisResult, PhotoAsset, PreviewTier,
+    RawPreviewIndex, RgbHistogram,
 };
 
-pub const SHARED_THUMB_DECODE_EDGE: u32 = 320;
+pub const SHARED_THUMB_DECODE_EDGE: u32 = 360;
 const MAX_DECODED_EDGE: u32 = 16_384;
 const MAX_DECODED_RGBA_BYTES: usize = 512 * 1024 * 1024;
 const MAX_STANDARD_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -39,28 +43,47 @@ pub(crate) fn checked_rgba_len(width: u32, height: u32) -> IrisResult<usize> {
     Ok(len)
 }
 
-fn decode_full_rgba(
+struct DecodedRgbaPayload {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    exif: ExifInfo,
+    source_label: String,
+    new_index: Option<RawPreviewIndex>,
+}
+
+fn decode_tier_rgba(
     asset: &PhotoAsset,
+    tier: PreviewTier,
     allow_slow_raw_fallback: bool,
+    cached_index: Option<&RawPreviewIndex>,
     is_cancelled: &dyn Fn() -> bool,
-) -> IrisResult<(u32, u32, Vec<u8>, ExifInfo, String)> {
+) -> IrisResult<DecodedRgbaPayload> {
     if is_cancelled() {
         return Err(IrisError::Cancelled);
     }
 
-    let (width, height, rgba_raw, exif, source_label) = match asset.kind {
+    let mut payload = match asset.kind {
         AssetKind::JpgOnly | AssetKind::RawPlusJpg => {
             if let Some(jpg_path) = &asset.jpg_path {
-                decode_standard_file(
+                let (width, height, rgba, exif, source_label) = decode_standard_file(
                     jpg_path,
                     if allow_slow_raw_fallback {
                         asset.raw_path.as_deref()
                     } else {
                         None
                     },
-                )?
+                )?;
+                DecodedRgbaPayload {
+                    width,
+                    height,
+                    rgba,
+                    exif,
+                    source_label,
+                    new_index: None,
+                }
             } else if let Some(raw_path) = &asset.raw_path {
-                decode_raw_file(raw_path, allow_slow_raw_fallback)?
+                decode_raw_file_for_tier(raw_path, tier, allow_slow_raw_fallback, cached_index)?
             } else {
                 return Err(IrisError::UnsupportedAsset(asset.stem.clone()));
             }
@@ -70,16 +93,18 @@ fn decode_full_rgba(
                 .raw_path
                 .as_ref()
                 .ok_or_else(|| IrisError::UnsupportedAsset(asset.stem.clone()))?;
-            decode_raw_file(raw_path, allow_slow_raw_fallback)?
+            decode_raw_file_for_tier(raw_path, tier, allow_slow_raw_fallback, cached_index)?
         }
     };
 
-    let expected_len = checked_rgba_len(width, height)?;
-    if rgba_raw.len() < expected_len {
+    let expected_len = checked_rgba_len(payload.width, payload.height)?;
+    if payload.rgba.len() < expected_len {
         return Err(IrisError::Decode(format!(
-            "Truncated RGBA buffer for {} ({width}x{height}: got {}, need {expected_len})",
+            "Truncated RGBA buffer for {} ({}x{}: got {}, need {expected_len})",
             asset.stem,
-            rgba_raw.len()
+            payload.width,
+            payload.height,
+            payload.rgba.len()
         )));
     }
 
@@ -87,15 +112,23 @@ fn decode_full_rgba(
         return Err(IrisError::Cancelled);
     }
 
-    let (rot_w, rot_h, rotated_rgba) =
-        apply_exif_orientation(width, height, rgba_raw, exif.orientation);
-    Ok((rot_w, rot_h, rotated_rgba, exif, source_label))
+    let (rot_w, rot_h, rotated_rgba) = apply_exif_orientation(
+        payload.width,
+        payload.height,
+        payload.rgba,
+        payload.exif.orientation,
+    );
+    payload.width = rot_w;
+    payload.height = rot_h;
+    payload.rgba = rotated_rgba;
+    Ok(payload)
 }
 
 /// Decodes the full preview for a `PhotoAsset` following the priority chain:
 /// 1. `jpg_path` for `RawPlusJpg` / `JpgOnly`
 /// 2. `.RAF` fast-path for Fujifilm `.RAF` files (with fallback to `libraw_r`)
-/// 3. `libraw_r` FFI for all other RAW files
+/// 3. Pure-Rust TIFF/DNG fast-path (`PreviewTier::Full`, with fallback to `libraw_r`)
+/// 4. `libraw_r` FFI for all other RAW files
 pub fn decode_full_preview(asset: &PhotoAsset) -> IrisResult<DecodedImage> {
     decode_full_preview_with_options(asset, true, &|| false)
 }
@@ -107,27 +140,47 @@ pub fn decode_full_preview_with_options(
     include_histogram_and_raw_exif: bool,
     is_cancelled: &dyn Fn() -> bool,
 ) -> IrisResult<DecodedImage> {
-    let (rot_w, rot_h, rotated_rgba, exif, source_label) =
-        decode_full_rgba(asset, include_histogram_and_raw_exif, is_cancelled)?;
+    decode_full_preview_with_index(asset, include_histogram_and_raw_exif, None, is_cancelled)
+        .map(|(img, _)| img)
+}
+
+/// Decodes the full preview using an optional cached `RawPreviewIndex` and returns any
+/// newly discovered `RawPreviewIndex` for future O(1) extractions.
+pub fn decode_full_preview_with_index(
+    asset: &PhotoAsset,
+    include_histogram_and_raw_exif: bool,
+    cached_index: Option<&RawPreviewIndex>,
+    is_cancelled: &dyn Fn() -> bool,
+) -> IrisResult<(DecodedImage, Option<RawPreviewIndex>)> {
+    let payload = decode_tier_rgba(
+        asset,
+        PreviewTier::Full,
+        include_histogram_and_raw_exif,
+        cached_index,
+        is_cancelled,
+    )?;
     if is_cancelled() {
         return Err(IrisError::Cancelled);
     }
 
     let histogram = if include_histogram_and_raw_exif {
-        compute_histogram(&rotated_rgba)
+        compute_histogram(&payload.rgba)
     } else {
         RgbHistogram::default()
     };
 
-    Ok(DecodedImage {
-        width: rot_w,
-        height: rot_h,
-        rgba_bytes: Arc::new(rotated_rgba),
-        exif,
-        histogram,
-        source_label,
-        is_extended_metadata_ready: include_histogram_and_raw_exif,
-    })
+    Ok((
+        DecodedImage {
+            width: payload.width,
+            height: payload.height,
+            rgba_bytes: Arc::new(payload.rgba),
+            exif: payload.exif,
+            histogram,
+            source_label: payload.source_label,
+            is_extended_metadata_ready: include_histogram_and_raw_exif,
+        },
+        payload.new_index,
+    ))
 }
 
 /// Enriches an already-decoded `DecodedImage` with its RGB histogram and any missing
@@ -202,7 +255,7 @@ pub fn scale_thumbnail_from_decoded(
     }
 
     let (dst_w, dst_h, resized_bytes) =
-        resize_rgba_lanczos3(decoded.width, decoded.height, &decoded.rgba_bytes, max_edge)?;
+        resize_rgba_box(decoded.width, decoded.height, &decoded.rgba_bytes, max_edge)?;
 
     Ok(DecodedImage {
         width: dst_w,
@@ -215,7 +268,7 @@ pub fn scale_thumbnail_from_decoded(
     })
 }
 
-fn resize_rgba_lanczos3(
+fn resize_rgba_box(
     full_w: u32,
     full_h: u32,
     rgba_slice: &[u8],
@@ -239,9 +292,8 @@ fn resize_rgba_lanczos3(
 
     let mut dst_img = Image::new(dst_w, dst_h, PixelType::U8x4);
     let mut resizer = Resizer::new();
-    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(
-        fast_image_resize::FilterType::Lanczos3,
-    ));
+    let options =
+        ResizeOptions::new().resize_alg(ResizeAlg::Convolution(fast_image_resize::FilterType::Box));
     resizer
         .resize(&src_img, &mut dst_img, Some(&options))
         .map_err(|e| IrisError::Resize(e.to_string()))?;
@@ -249,7 +301,8 @@ fn resize_rgba_lanczos3(
     Ok((dst_w, dst_h, dst_img.into_vec()))
 }
 
-/// Decodes a sharp thumbnail bounded by `max_edge` using SIMD `fast_image_resize`.
+/// Decodes a sharp thumbnail bounded by `max_edge` using `PreviewTier::Thumbnail`
+/// and SIMD `fast_image_resize` (`FilterType::Box`).
 pub fn decode_thumbnail(asset: &PhotoAsset, max_edge: u32) -> IrisResult<DecodedImage> {
     decode_thumbnail_cancellable(asset, max_edge, &|| false)
 }
@@ -260,36 +313,59 @@ pub fn decode_thumbnail_cancellable(
     max_edge: u32,
     is_cancelled: &dyn Fn() -> bool,
 ) -> IrisResult<DecodedImage> {
-    let (full_w, full_h, full_rgba, exif, source_label) =
-        decode_full_rgba(asset, false, is_cancelled)?;
+    decode_thumbnail_with_index(asset, max_edge, None, is_cancelled).map(|(img, _)| img)
+}
+
+/// Decodes a thumbnail requesting `PreviewTier::Thumbnail`, using an optional cached
+/// `RawPreviewIndex` and returning any newly discovered index.
+pub fn decode_thumbnail_with_index(
+    asset: &PhotoAsset,
+    max_edge: u32,
+    cached_index: Option<&RawPreviewIndex>,
+    is_cancelled: &dyn Fn() -> bool,
+) -> IrisResult<(DecodedImage, Option<RawPreviewIndex>)> {
+    let payload = decode_tier_rgba(
+        asset,
+        PreviewTier::Thumbnail,
+        false,
+        cached_index,
+        is_cancelled,
+    )?;
     if is_cancelled() {
         return Err(IrisError::Cancelled);
     }
 
-    let max_dim = full_w.max(full_h);
+    let max_dim = payload.width.max(payload.height);
     if max_edge == 0 || max_dim <= max_edge {
-        return Ok(DecodedImage {
-            width: full_w,
-            height: full_h,
-            rgba_bytes: Arc::new(full_rgba),
-            exif,
-            histogram: RgbHistogram::default(),
-            source_label: format!("{source_label} (thumb)"),
-            is_extended_metadata_ready: false,
-        });
+        return Ok((
+            DecodedImage {
+                width: payload.width,
+                height: payload.height,
+                rgba_bytes: Arc::new(payload.rgba),
+                exif: payload.exif,
+                histogram: RgbHistogram::default(),
+                source_label: format!("{} (thumb)", payload.source_label),
+                is_extended_metadata_ready: false,
+            },
+            payload.new_index,
+        ));
     }
 
-    let (dst_w, dst_h, resized_bytes) = resize_rgba_lanczos3(full_w, full_h, &full_rgba, max_edge)?;
+    let (dst_w, dst_h, resized_bytes) =
+        resize_rgba_box(payload.width, payload.height, &payload.rgba, max_edge)?;
 
-    Ok(DecodedImage {
-        width: dst_w,
-        height: dst_h,
-        rgba_bytes: Arc::new(resized_bytes),
-        exif,
-        histogram: RgbHistogram::default(),
-        source_label: format!("{source_label} (thumb)"),
-        is_extended_metadata_ready: false,
-    })
+    Ok((
+        DecodedImage {
+            width: dst_w,
+            height: dst_h,
+            rgba_bytes: Arc::new(resized_bytes),
+            exif: payload.exif,
+            histogram: RgbHistogram::default(),
+            source_label: format!("{} (thumb)", payload.source_label),
+            is_extended_metadata_ready: false,
+        },
+        payload.new_index,
+    ))
 }
 
 fn read_bounded_image_bytes(path: &Path) -> IrisResult<Vec<u8>> {
@@ -344,10 +420,12 @@ fn decode_standard_file(
     }
 }
 
-fn decode_raw_file(
+fn decode_raw_file_for_tier(
     path: &Path,
+    tier: PreviewTier,
     read_raw_container_exif: bool,
-) -> IrisResult<(u32, u32, Vec<u8>, ExifInfo, String)> {
+    cached_index: Option<&RawPreviewIndex>,
+) -> IrisResult<DecodedRgbaPayload> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -360,8 +438,29 @@ fn decode_raw_file(
         ExifInfo::default()
     };
 
+    let mut discovered_index: Option<RawPreviewIndex> = None;
+
     if ext == "raf" {
-        if let Ok(jpeg_bytes) = extract_raf_embedded_jpeg(path) {
+        if let Some(idx) = cached_index {
+            if let Ok(jpeg_bytes) = read_preview_from_index(path, idx, tier) {
+                if let Ok((w, h, rgba)) = decode_jpeg_to_rgba(&jpeg_bytes) {
+                    let jpeg_exif = read_exif_from_jpeg_bytes(&jpeg_bytes);
+                    if exif.camera_model.is_none() {
+                        exif = jpeg_exif;
+                    } else if exif.orientation == 1 && jpeg_exif.orientation != 1 {
+                        exif.orientation = jpeg_exif.orientation;
+                    }
+                    return Ok(DecodedRgbaPayload {
+                        width: w,
+                        height: h,
+                        rgba,
+                        exif,
+                        source_label: idx.source_label.to_string(),
+                        new_index: None,
+                    });
+                }
+            }
+        } else if let Ok((idx, jpeg_bytes)) = extract_raf_preview_with_index(path) {
             if let Ok((w, h, rgba)) = decode_jpeg_to_rgba(&jpeg_bytes) {
                 let jpeg_exif = read_exif_from_jpeg_bytes(&jpeg_bytes);
                 if exif.camera_model.is_none() {
@@ -369,7 +468,53 @@ fn decode_raw_file(
                 } else if exif.orientation == 1 && jpeg_exif.orientation != 1 {
                     exif.orientation = jpeg_exif.orientation;
                 }
-                return Ok((w, h, rgba, exif, "RAF-FastPath".to_string()));
+                return Ok(DecodedRgbaPayload {
+                    width: w,
+                    height: h,
+                    rgba,
+                    exif,
+                    source_label: idx.source_label.to_string(),
+                    new_index: Some(idx),
+                });
+            }
+            discovered_index = Some(idx);
+        }
+    } else if is_tiff_fastpath_extension(&ext) {
+        let fastpath_attempt = if let Some(idx) = cached_index {
+            (None, read_preview_from_index(path, idx, tier), *idx)
+        } else {
+            let (idx_opt, bytes_res) = extract_tiff_preview_for_tier(path, tier);
+            let idx_copy = idx_opt.unwrap_or(RawPreviewIndex {
+                small: None,
+                full: None,
+                orientation: 1,
+                source_label: "TIFF-FastPath",
+            });
+            (idx_opt, bytes_res, idx_copy)
+        };
+
+        if let Some(idx) = fastpath_attempt.0 {
+            discovered_index = Some(idx);
+        }
+
+        if let Ok(jpeg_bytes) = fastpath_attempt.1 {
+            if let Ok((w, h, rgba)) = decode_jpeg_to_rgba(&jpeg_bytes) {
+                let jpeg_exif = read_exif_from_jpeg_bytes(&jpeg_bytes);
+                let container_orient = fastpath_attempt.2.orientation;
+                if exif.camera_model.is_none() {
+                    exif = jpeg_exif;
+                }
+                if container_orient != 1 && (!read_raw_container_exif || exif.orientation == 1) {
+                    exif.orientation = container_orient;
+                }
+                return Ok(DecodedRgbaPayload {
+                    width: w,
+                    height: h,
+                    rgba,
+                    exif,
+                    source_label: fastpath_attempt.2.source_label.to_string(),
+                    new_index: discovered_index,
+                });
             }
         }
     }
@@ -381,7 +526,14 @@ fn decode_raw_file(
                 exif = jpeg_exif;
             }
             let (w, h, rgba) = decode_jpeg_to_rgba(&jpeg_bytes)?;
-            Ok((w, h, rgba, exif, "LibRaw-Thumb".to_string()))
+            Ok(DecodedRgbaPayload {
+                width: w,
+                height: h,
+                rgba,
+                exif,
+                source_label: "LibRaw-Thumb".to_string(),
+                new_index: discovered_index,
+            })
         }
         LibRawImageOutput::Rgb8 {
             width,
@@ -392,7 +544,14 @@ fn decode_raw_file(
                 exif = read_exif_from_path(path);
             }
             let rgba = rgb8_to_rgba8(width, height, &data)?;
-            Ok((width, height, rgba, exif, "LibRaw-Demosaic".to_string()))
+            Ok(DecodedRgbaPayload {
+                width,
+                height,
+                rgba,
+                exif,
+                source_label: "LibRaw-Demosaic".to_string(),
+                new_index: discovered_index,
+            })
         }
     }
 }
@@ -539,8 +698,8 @@ mod tests {
 
         let thumb =
             scale_thumbnail_from_decoded(&enriched, SHARED_THUMB_DECODE_EDGE).expect("scale thumb");
-        assert_eq!(thumb.width, 320);
-        assert_eq!(thumb.height, 240);
+        assert_eq!(thumb.width, 360);
+        assert_eq!(thumb.height, 270);
         assert!(!thumb.is_extended_metadata_ready);
     }
 

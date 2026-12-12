@@ -26,6 +26,12 @@ type ActivePicturesMap = Rc<RefCell<HashMap<usize, (usize, gtk::Picture)>>>;
 pub struct IrisFilmstrip {
     revealer: gtk::Revealer,
     list_view: gtk::ListView,
+    thumb_pool: Arc<ThumbnailWorkerPool>,
+    active_pictures: ActivePicturesMap,
+    pending_ids: Rc<RefCell<HashSet<usize>>>,
+    pending_epoch: Rc<Cell<u64>>,
+    handlers: HandlerMap,
+    thumb_tx: async_channel::Sender<ThumbResult>,
 }
 
 impl IrisFilmstrip {
@@ -150,7 +156,7 @@ impl IrisFilmstrip {
         let pending_bind = Rc::clone(&pending_ids);
         let pending_epoch_bind = Rc::clone(&pending_epoch);
         let handlers_bind = Rc::clone(&handlers);
-        let tx_bind = tx;
+        let tx_bind = tx.clone();
 
         factory.connect_bind(move |_, item| {
             let Some(list_item) = item.downcast_ref::<gtk::ListItem>() else {
@@ -322,6 +328,52 @@ impl IrisFilmstrip {
         Self {
             revealer,
             list_view,
+            thumb_pool,
+            active_pictures,
+            pending_ids,
+            pending_epoch,
+            handlers,
+            thumb_tx: tx,
+        }
+    }
+
+    /// Clears paintables on currently bound filmstrip cards and re-enqueues them at the latest folder epoch.
+    pub fn reload_visible_thumbnails(&self) {
+        let current_epoch = self.thumb_pool.current_folder_epoch();
+        self.pending_epoch.set(current_epoch);
+        self.pending_ids.borrow_mut().clear();
+
+        let bound: Vec<(usize, usize, gtk::Picture)> = self
+            .active_pictures
+            .borrow()
+            .iter()
+            .map(|(&key, (asset_id, pic))| (key, *asset_id, pic.clone()))
+            .collect();
+
+        for (key, asset_id, pic) in bound {
+            pic.set_paintable(gdk::Paintable::NONE);
+            let job_info = self
+                .handlers
+                .borrow()
+                .get(&key)
+                .and_then(|(po, _, cancel)| {
+                    if cancel.load(Ordering::Relaxed) {
+                        None
+                    } else {
+                        po.asset().map(|a| (a, Arc::clone(cancel)))
+                    }
+                });
+            if let Some((asset, cancel)) = job_info {
+                if self.pending_ids.borrow_mut().insert(asset_id) {
+                    self.thumb_pool.enqueue(
+                        asset,
+                        SHARED_THUMB_DECODE_EDGE,
+                        current_epoch,
+                        cancel,
+                        self.thumb_tx.clone(),
+                    );
+                }
+            }
         }
     }
 
