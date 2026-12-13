@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -189,6 +190,7 @@ struct WindowState {
     open_folder_epoch: u64,
     xmp_hydration_epoch: u64,
     target_scan_epoch: u64,
+    extended_meta_epoch: Arc<AtomicU64>,
     pending_direct_copy_asset_id: Option<usize>,
     pending_direct_copy_auto_advance: bool,
     target_queue_pending_count: usize,
@@ -281,6 +283,7 @@ impl Default for WindowState {
             open_folder_epoch: 0,
             xmp_hydration_epoch: 0,
             target_scan_epoch: 0,
+            extended_meta_epoch: Arc::new(AtomicU64::new(0)),
             pending_direct_copy_asset_id: None,
             pending_direct_copy_auto_advance: false,
             target_queue_pending_count: 0,
@@ -453,6 +456,7 @@ impl IrisWindow {
                         }
                         st.xmp_hydration_epoch = st.xmp_hydration_epoch.wrapping_add(1);
                         st.target_scan_epoch = st.target_scan_epoch.wrapping_add(1);
+                        st.extended_meta_epoch.fetch_add(1, Ordering::AcqRel);
                         st.pending_direct_copy_asset_id = None;
                         st.pending_direct_copy_auto_advance = false;
                         st.user_modified_asset_ids.clear();
@@ -1692,6 +1696,7 @@ impl IrisWindow {
     fn display_selected_asset(&self) {
         let (old_timer, pos, total, total_all, cache, decode_tx, filmstrip, grid_view) = {
             let mut st = self.imp().state.borrow_mut();
+            st.extended_meta_epoch.fetch_add(1, Ordering::AcqRel);
             let old_timer = st.spinner_timer.take();
             let pos = st.selection.selected();
             let total = st.filter_model.n_items();
@@ -1800,7 +1805,7 @@ impl IrisWindow {
             self.imp().state.borrow_mut().active_decode_asset_id = None;
             self.hide_spinner();
             self.apply_decoded(&asset, &decoded);
-            self.maybe_enrich_extended_metadata(&asset, &decoded, cache.current_epoch());
+            self.maybe_enrich_extended_metadata(&asset, &decoded);
             self.prefetch_neighbors(pos, total);
             return;
         }
@@ -1988,7 +1993,7 @@ impl IrisWindow {
         match msg.result {
             Ok(decoded) => {
                 self.apply_decoded(&asset, &decoded);
-                self.maybe_enrich_extended_metadata(&asset, &decoded, current_epoch);
+                self.maybe_enrich_extended_metadata(&asset, &decoded);
                 self.prefetch_neighbors(pos, total);
             }
             Err(IrisError::Cancelled) => {}
@@ -2002,6 +2007,7 @@ impl IrisWindow {
         let (cache, thumb_pool) = {
             let mut st = self.imp().state.borrow_mut();
             st.active_decode_asset_id = None;
+            st.extended_meta_epoch.fetch_add(1, Ordering::AcqRel);
             st.thumb_pool.advance_folder_epoch();
             (Arc::clone(&st.cache), Arc::clone(&st.thumb_pool))
         };
@@ -2078,22 +2084,19 @@ impl IrisWindow {
         }
     }
 
-    fn maybe_enrich_extended_metadata(
-        &self,
-        asset: &PhotoAsset,
-        decoded: &Arc<DecodedImage>,
-        epoch: u64,
-    ) {
+    fn maybe_enrich_extended_metadata(&self, asset: &PhotoAsset, decoded: &Arc<DecodedImage>) {
         if decoded.is_extended_metadata_ready {
             return;
         }
-        let (should_enrich, cache, extended_tx) = {
+        let (should_enrich, cache, extended_tx, meta_epoch, meta_epoch_ref) = {
             let st = self.imp().state.borrow();
             let exif_open = st.split_view.as_ref().is_some_and(|s| s.shows_sidebar());
             (
                 exif_open && !st.quick_cull_mode,
                 Arc::clone(&st.cache),
                 st.extended_tx.clone(),
+                st.extended_meta_epoch.load(Ordering::Acquire),
+                Arc::clone(&st.extended_meta_epoch),
             )
         };
         if !should_enrich {
@@ -2102,17 +2105,17 @@ impl IrisWindow {
         let asset_bg = asset.clone();
         let decoded_bg = Arc::clone(decoded);
         rayon::spawn(move || {
-            if cache.current_epoch() != epoch {
+            if meta_epoch_ref.load(Ordering::Acquire) != meta_epoch {
                 return;
             }
             let enriched = Arc::new(populate_histogram_and_extended_exif(&asset_bg, &decoded_bg));
-            if cache.current_epoch() != epoch {
+            if meta_epoch_ref.load(Ordering::Acquire) != meta_epoch {
                 return;
             }
             cache.insert_full(asset_bg.id, Arc::clone(&enriched));
             let _ = extended_tx.send_blocking(ExtendedMetaMsg {
                 asset_id: asset_bg.id,
-                epoch,
+                epoch: meta_epoch,
                 enriched,
             });
         });
@@ -2125,8 +2128,13 @@ impl IrisWindow {
         let Some(asset) = photo_obj.asset() else {
             return;
         };
-        let current_epoch = self.imp().state.borrow().cache.current_epoch();
-        if msg.epoch != current_epoch || msg.asset_id != asset.id {
+        let current_meta_epoch = self
+            .imp()
+            .state
+            .borrow()
+            .extended_meta_epoch
+            .load(Ordering::Acquire);
+        if msg.epoch != current_meta_epoch || msg.asset_id != asset.id {
             return;
         }
         let st = self.imp().state.borrow();
@@ -2151,11 +2159,15 @@ impl IrisWindow {
                 if let Some(asset) = po.asset() {
                     if let Some(decoded) = cache.peek_full(asset.id) {
                         if !decoded.is_extended_metadata_ready {
-                            self.maybe_enrich_extended_metadata(
-                                &asset,
-                                &decoded,
-                                cache.current_epoch(),
-                            );
+                            self.maybe_enrich_extended_metadata(&asset, &decoded);
+                        } else {
+                            let st = self.imp().state.borrow();
+                            if let Some(panel) = &st.exif_panel {
+                                panel.update(&asset, &decoded);
+                            }
+                            if let Some(pill) = &st.exif_pill {
+                                pill.set_text(&format_exif_pill(&decoded.exif));
+                            }
                         }
                     }
                 }

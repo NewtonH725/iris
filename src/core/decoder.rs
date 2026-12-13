@@ -196,7 +196,14 @@ pub fn populate_histogram_and_extended_exif(
     let histogram = compute_histogram(&decoded.rgba_bytes);
     let mut exif = decoded.exif.clone();
     if let Some(ref raw_path) = asset.raw_path {
-        if exif.camera_model.is_none() || exif.lens_model.is_none() || exif.date_taken.is_none() {
+        if exif.camera_model.is_none()
+            || exif.lens_model.is_none()
+            || exif.date_taken.is_none()
+            || exif.focal_length_mm.is_none()
+            || exif.shutter_speed.is_none()
+            || exif.aperture.is_none()
+            || exif.iso.is_none()
+        {
             let raw_exif = read_exif_from_path(raw_path);
             if exif.camera_model.is_none() {
                 exif.camera_model = raw_exif.camera_model;
@@ -221,6 +228,9 @@ pub fn populate_histogram_and_extended_exif(
             }
             if exif.iso.is_none() {
                 exif.iso = raw_exif.iso;
+            }
+            if exif.color_profile == "sRGB" && raw_exif.color_profile != "sRGB" {
+                exif.color_profile = raw_exif.color_profile;
             }
         }
     }
