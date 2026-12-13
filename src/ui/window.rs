@@ -936,10 +936,21 @@ impl IrisWindow {
         filmstrip_toggle_btn.set_tooltip_text(Some("Filmstrip in basso (B)"));
         let win_weak = self.downgrade();
         filmstrip_toggle_btn.connect_toggled(move |btn| {
-            if let Some(win) = win_weak.upgrade() {
-                if let Some(fs) = win.imp().state.borrow().filmstrip.as_ref() {
-                    fs.set_revealed(btn.is_active());
-                }
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            let active = btn.is_active();
+            let (fs_opt, quick) = {
+                let st = win.imp().state.borrow();
+                (st.filmstrip.clone(), st.quick_cull_mode)
+            };
+            if let Some(fs) = fs_opt {
+                fs.set_revealed(!quick && active);
+            }
+            let mut cfg = AppConfig::load_or_default();
+            if cfg.filmstrip_open != active {
+                cfg.filmstrip_open = active;
+                let _ = cfg.save();
             }
         });
 
@@ -1302,10 +1313,15 @@ impl IrisWindow {
                 .map(|s| s.shows_sidebar())
                 .unwrap_or(false);
             cfg.filmstrip_open = st
-                .filmstrip
+                .filmstrip_toggle_btn
                 .as_ref()
-                .map(|f| f.is_revealed())
-                .unwrap_or(false);
+                .map(|b| b.is_active())
+                .unwrap_or_else(|| {
+                    st.filmstrip
+                        .as_ref()
+                        .map(|f| f.is_revealed())
+                        .unwrap_or(true)
+                });
             cfg.grid_thumb_size = st
                 .grid_view
                 .as_ref()
@@ -3832,7 +3848,8 @@ impl IrisWindow {
                     glib::Propagation::Stop
                 }
                 gdk::Key::b | gdk::Key::B => {
-                    if let Some(btn) = win.imp().state.borrow().filmstrip_toggle_btn.as_ref() {
+                    let btn_opt = win.imp().state.borrow().filmstrip_toggle_btn.clone();
+                    if let Some(btn) = btn_opt {
                         btn.set_active(!btn.is_active());
                     }
                     glib::Propagation::Stop

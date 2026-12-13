@@ -35,7 +35,7 @@ impl Default for AppConfig {
             window_height: 860,
             is_maximized: false,
             exif_panel_open: false,
-            filmstrip_open: false,
+            filmstrip_open: true,
             grid_thumb_size: 210,
             check_updates_on_startup: true,
             selected_target_dir: None,
@@ -223,6 +223,22 @@ mod tests {
         assert_eq!(fallback, AppConfig::default());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_filmstrip_open_default_and_serde_overrides() {
+        assert!(AppConfig::default().filmstrip_open);
+
+        let empty_json: AppConfig = serde_json::from_str("{}").expect("deserialize empty json");
+        assert!(empty_json.filmstrip_open);
+
+        let partial_json: AppConfig =
+            serde_json::from_str(r#"{"window_width": 1280}"#).expect("deserialize partial json");
+        assert!(partial_json.filmstrip_open);
+
+        let explicit_false: AppConfig = serde_json::from_str(r#"{"filmstrip_open": false}"#)
+            .expect("deserialize explicit false");
+        assert!(!explicit_false.filmstrip_open);
     }
 
     #[test]
