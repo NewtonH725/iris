@@ -29,3 +29,4 @@ Questo repository segue il framework operativo **DOE (Directives, Orchestration,
 - **Zero `unwrap()` / `expect()`** nei percorsi di I/O file, decodifica immagine, FFI e rete/auto-updater: propagare sempre gli errori tramite `thiserror`.
 - **Thread-safety LibRaw**: usare esclusivamente `libraw_r` (versione reentrant) e non condividere mai `LibRawHandle` tra thread.
 - **Auto-update senza `sudo`**: l'aggiornamento automatico opera in spazio utente nella directory del binario corrente con verifica SHA256 obbligatoria e sostituzione atomica (`rename` sullo stesso filesystem).
+- **Changelog sintetico obbligatorio**: prima di ogni release, aggiornare `CHANGELOG.md` con una sezione `## vX.Y.Z` contenente 3–5 punti elenco sintetici in italiano (testo semplice, senza link o formattazione Markdown rumorosa).

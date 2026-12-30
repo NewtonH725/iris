@@ -36,6 +36,19 @@ def read_cargo_version(cargo_toml: Path) -> str:
     return match.group(1)
 
 
+def extract_changelog_notes(repo_root: Path, tag: str) -> str:
+    changelog_path = repo_root / "CHANGELOG.md"
+    if not changelog_path.is_file():
+        raise RuntimeError("CHANGELOG.md not found at repository root")
+    content = changelog_path.read_text(encoding="utf-8")
+    pattern = rf"^##\s+{re.escape(tag)}\s*\n(.*?)(?=^##\s+|\Z)"
+    match = re.search(pattern, content, re.MULTILINE | re.DOTALL)
+    notes = match.group(1).strip() if match else ""
+    if not notes:
+        raise RuntimeError(f"Missing or empty '## {tag}' section in CHANGELOG.md")
+    return notes
+
+
 def compute_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as f:
@@ -82,9 +95,10 @@ def main() -> int:
     # 1. Verify clean build & tests locally first
     run_checked([sys.executable, str(repo_root / "execution" / "verify_build.py")], repo_root)
 
-    # 2. Read version
+    # 2. Read version & validate concise CHANGELOG.md entry
     version = read_cargo_version(repo_root / "Cargo.toml")
     tag = f"v{version}"
+    release_notes = extract_changelog_notes(repo_root, tag)
 
     if not args.local_only:
         # 3. Push main & annotated tag to trigger multi-platform CI workflow
@@ -138,7 +152,8 @@ def main() -> int:
             str(checksum_path),
             "--title",
             f"Iris {tag}",
-            "--generate-notes",
+            "--notes",
+            release_notes,
         ],
         repo_root,
     )

@@ -13,7 +13,7 @@
 - **Tag**: `vX.Y.Z` corrispondente a `version = "X.Y.Z"` in `Cargo.toml`.
 
 ## Procedura di Release Multi-Piattaforma (`execution/prepare_release.py` + GitHub Actions)
-1. Assicurarsi che il working tree Git sia pulito e la versione in `Cargo.toml` sia aggiornata.
+1. Assicurarsi che il working tree Git sia pulito, la versione in `Cargo.toml` sia aggiornata e che `CHANGELOG.md` contenga la sezione `## vX.Y.Z` (3–5 punti elenco sintetici in italiano, testo semplice senza Markdown rumoroso, usati sia su GitHub Releases sia nel dialogo di aggiornamento in-app).
 2. Eseguire:
    ```bash
    python3 execution/prepare_release.py

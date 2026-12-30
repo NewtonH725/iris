@@ -234,6 +234,29 @@ jobs:
       contents: write
     runs-on: ubuntu-24.04
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          mkdir -p .tmp
+          python3 - <<'EOF'
+          import re, sys, os
+          from pathlib import Path
+          tag = os.environ["GITHUB_REF_NAME"]
+          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = rf"^##\s+{re.escape(tag)}\s*\n(.*?)(?=^##\s+|\Z)"
+          m = re.search(pattern, text, re.MULTILINE | re.DOTALL)
+          notes = m.group(1).strip() if m else ""
+          if not notes:
+              print(f"Missing or empty CHANGELOG.md section for {tag}", file=sys.stderr)
+              sys.exit(1)
+          Path(".tmp/release-notes.md").write_text(notes + "\n", encoding="utf-8")
+          print(notes)
+          EOF
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+
       - name: Download Linux assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -275,7 +298,8 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: Iris ${{ github.ref_name }}
-          generate_release_notes: true
+          body_path: .tmp/release-notes.md
+          generate_release_notes: false
           files: |
             release-assets/iris-linux-x86_64.tar.gz
             release-assets/iris-linux-x86_64.tar.gz.sha256
