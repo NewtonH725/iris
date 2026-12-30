@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "iris"
-version = "1.7.3"
+version = "1.8.0"
 dependencies = [
  "async-channel",
  "bindgen",
@@ -979,7 +979,9 @@ dependencies = [
  "image",
  "kamadak-exif",
  "libadwaita",
+ "libc",
  "lru",
+ "minisign-verify",
  "pkg-config",
  "quick-xml",
  "rayon",
@@ -1178,6 +1180,12 @@ name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
+name = "minisign-verify"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22f9645cb765ea72b8111f36c522475d2daa0d22c957a9826437e97534bc4e9e"
 
 [[package]]
 name = "miniz_oxide"

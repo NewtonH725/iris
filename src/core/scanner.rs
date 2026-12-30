@@ -11,6 +11,8 @@ use crate::core::types::{AssetKind, CullingMetadata, IrisError, IrisResult, Phot
 use crate::core::xmp::read_xmp;
 
 pub const DEFAULT_DEFER_XMP_THRESHOLD: usize = 8;
+const MAX_SCAN_DEPTH: usize = 32;
+const MAX_SCANNED_GROUPS: usize = 200_000;
 
 static NEXT_ASSET_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -120,9 +122,12 @@ pub fn scan_path_with_exclusions(
 
     let mut all_groups: Vec<PendingGroup> = Vec::new();
     let mut total_xmp_sidecars: usize = 0;
-    let mut dir_stack: Vec<PathBuf> = vec![dir.clone()];
+    let mut dir_stack: Vec<(PathBuf, usize)> = vec![(dir.clone(), 0)];
 
-    while let Some(current_dir) = dir_stack.pop() {
+    while let Some((current_dir, depth)) = dir_stack.pop() {
+        if all_groups.len() >= MAX_SCANNED_GROUPS {
+            break;
+        }
         let read_dir = match fs::read_dir(&current_dir) {
             Ok(rd) => rd,
             Err(err) => {
@@ -147,7 +152,7 @@ pub fn scan_path_with_exclusions(
             };
 
             if ft.is_dir() {
-                if !recursive {
+                if !recursive || depth >= MAX_SCAN_DEPTH {
                     continue;
                 }
                 let is_hidden = path
@@ -164,12 +169,24 @@ pub fn scan_path_with_exclusions(
                         .and_then(|ec| fs::canonicalize(&path).ok().map(|pc| &pc == ec))
                         .unwrap_or(false);
                 if !is_excluded {
-                    dir_stack.push(path);
+                    dir_stack.push((path, depth + 1));
                 }
                 continue;
             }
 
-            if !(ft.is_file() || (ft.is_symlink() && path.is_file())) {
+            if ft.is_symlink() {
+                // Only allow file symlinks whose canonical target stays strictly inside the scanned root.
+                if !path.is_file() {
+                    continue;
+                }
+                let allowed_symlink = match (&root_canon, fs::canonicalize(&path)) {
+                    (Some(rc), Ok(target_canon)) => target_canon.starts_with(rc),
+                    _ => false,
+                };
+                if !allowed_symlink {
+                    continue;
+                }
+            } else if !ft.is_file() {
                 continue;
             }
 
@@ -308,25 +325,7 @@ pub fn scan_path_with_exclusions(
         })
         .collect();
 
-    match sort_order {
-        SortOrder::NaturalName => {
-            assets.sort_by(|a, b| {
-                let rel_a = relative_parent_key(&dir, a);
-                let rel_b = relative_parent_key(&dir, b);
-                natural_cmp(&rel_a, &rel_b).then_with(|| natural_cmp(&a.stem, &b.stem))
-            });
-        }
-        SortOrder::ModifiedTime => {
-            assets.sort_by(|a, b| {
-                let rel_a = relative_parent_key(&dir, a);
-                let rel_b = relative_parent_key(&dir, b);
-                a.modified_ts
-                    .cmp(&b.modified_ts)
-                    .then_with(|| natural_cmp(&rel_a, &rel_b))
-                    .then_with(|| natural_cmp(&a.stem, &b.stem))
-            });
-        }
-    }
+    sort_assets(&dir, &mut assets, sort_order);
 
     for asset in &mut assets {
         asset.id = NEXT_ASSET_ID.fetch_add(1, AtomicOrdering::Relaxed);
@@ -352,6 +351,47 @@ pub fn scan_path_with_exclusions(
         selected_index,
         needs_background_xmp_hydration: defer_xmp && has_any_attached_xmp,
     })
+}
+
+/// Sorts an asset slice in-place by `SortOrder` relative to `root_dir`.
+pub fn sort_assets(root_dir: &Path, assets: &mut [PhotoAsset], sort_order: SortOrder) {
+    match sort_order {
+        SortOrder::NaturalName => {
+            assets.sort_by(|a, b| {
+                let rel_a = relative_parent_key(root_dir, a);
+                let rel_b = relative_parent_key(root_dir, b);
+                natural_cmp(&rel_a, &rel_b).then_with(|| natural_cmp(&a.stem, &b.stem))
+            });
+        }
+        SortOrder::ModifiedTime => {
+            assets.sort_by(|a, b| {
+                let rel_a = relative_parent_key(root_dir, a);
+                let rel_b = relative_parent_key(root_dir, b);
+                a.modified_ts
+                    .cmp(&b.modified_ts)
+                    .then_with(|| natural_cmp(&rel_a, &rel_b))
+                    .then_with(|| natural_cmp(&a.stem, &b.stem))
+            });
+        }
+    }
+}
+
+/// Sorts an asset slice in-place by `SortOrder` relative to `root_dir` (ascending or descending).
+pub fn sort_assets_with_direction(
+    root_dir: &Path,
+    assets: &mut [PhotoAsset],
+    sort_order: SortOrder,
+    descending: bool,
+) {
+    sort_assets(root_dir, assets, sort_order);
+    if descending {
+        assets.reverse();
+    }
+}
+
+/// Returns the normalized relative subfolder path (`""` if in root) for display.
+pub fn relative_parent_display(root_dir: &Path, asset: &PhotoAsset) -> String {
+    relative_parent_key(root_dir, asset)
 }
 
 fn relative_parent_key(root: &Path, asset: &PhotoAsset) -> String {
@@ -768,5 +808,51 @@ mod tests {
         assert_eq!(hydrated[0].1.rating, 5);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sort_assets_with_direction() {
+        let root = Path::new("/photos");
+        let make_asset = |id: usize, stem: &str, ts: i64| PhotoAsset {
+            id,
+            stem: stem.to_string(),
+            raw_path: Some(root.join(format!("{stem}.RAF"))),
+            jpg_path: None,
+            xmp_path: None,
+            kind: AssetKind::RawOnly,
+            file_size_bytes: 100,
+            modified_ts: ts,
+            culling: CullingMetadata::default(),
+        };
+
+        let mut assets = vec![
+            make_asset(1, "IMG_10", 200),
+            make_asset(2, "IMG_2", 300),
+            make_asset(3, "IMG_1", 100),
+        ];
+
+        sort_assets_with_direction(root, &mut assets, SortOrder::NaturalName, false);
+        assert_eq!(
+            assets.iter().map(|a| a.stem.as_str()).collect::<Vec<_>>(),
+            vec!["IMG_1", "IMG_2", "IMG_10"]
+        );
+
+        sort_assets_with_direction(root, &mut assets, SortOrder::NaturalName, true);
+        assert_eq!(
+            assets.iter().map(|a| a.stem.as_str()).collect::<Vec<_>>(),
+            vec!["IMG_10", "IMG_2", "IMG_1"]
+        );
+
+        sort_assets_with_direction(root, &mut assets, SortOrder::ModifiedTime, false);
+        assert_eq!(
+            assets.iter().map(|a| a.stem.as_str()).collect::<Vec<_>>(),
+            vec!["IMG_1", "IMG_10", "IMG_2"]
+        );
+
+        sort_assets_with_direction(root, &mut assets, SortOrder::ModifiedTime, true);
+        assert_eq!(
+            assets.iter().map(|a| a.stem.as_str()).collect::<Vec<_>>(),
+            vec!["IMG_2", "IMG_10", "IMG_1"]
+        );
     }
 }

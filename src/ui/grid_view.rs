@@ -51,6 +51,7 @@ pub struct IrisGridView {
     scrolled: gtk::ScrolledWindow,
     grid_view: gtk::GridView,
     card_size: Rc<Cell<i32>>,
+    evaluation_mode: Rc<Cell<bool>>,
     cards: Rc<RefCell<Vec<glib::WeakRef<gtk::Box>>>>,
     thumb_pool: Arc<ThumbnailWorkerPool>,
     active_pictures: ActivePicturesMap,
@@ -62,17 +63,20 @@ pub struct IrisGridView {
 }
 
 impl IrisGridView {
-    pub fn new<F, R>(
+    pub fn new<F, R, L>(
         selection: &gtk::SingleSelection,
         thumb_pool: Arc<ThumbnailWorkerPool>,
         on_activate: F,
         on_request_remove_target: R,
+        on_long_press_toggle_backup: L,
     ) -> Self
     where
         F: Fn(u32) + 'static,
         R: Fn(usize) + 'static,
+        L: Fn(usize) + 'static,
     {
         let card_size = Rc::new(Cell::new(DEFAULT_CARD_SIZE));
+        let evaluation_mode = Rc::new(Cell::new(false));
         let cards: Rc<RefCell<Vec<glib::WeakRef<gtk::Box>>>> = Rc::new(RefCell::new(Vec::new()));
         let active_pictures: ActivePicturesMap = Rc::new(RefCell::new(HashMap::new()));
         let pending_ids: Rc<RefCell<HashSet<usize>>> = Rc::new(RefCell::new(HashSet::new()));
@@ -84,6 +88,7 @@ impl IrisGridView {
             Rc::new(RefCell::new(None));
         let deferred_raw: DeferredRawQueue = Rc::new(RefCell::new(Vec::new()));
         let on_remove_cb: Rc<dyn Fn(usize)> = Rc::new(on_request_remove_target);
+        let on_long_press_cb: Rc<dyn Fn(usize)> = Rc::new(on_long_press_toggle_backup);
 
         let (thumb_tx, thumb_rx) = async_channel::bounded::<ThumbResult>(THUMB_CHANNEL_CAP);
         let pictures_for_rx = Rc::clone(&active_pictures);
@@ -138,6 +143,7 @@ impl IrisGridView {
         let cards_setup = Rc::clone(&cards);
         let status_targets_setup = Rc::clone(&bound_status_targets);
         let remove_cb_setup = Rc::clone(&on_remove_cb);
+        let long_press_cb_setup = Rc::clone(&on_long_press_cb);
         factory.connect_setup(move |_, item| {
             let Some(list_item) = item.downcast_ref::<gtk::ListItem>() else {
                 return;
@@ -230,6 +236,18 @@ impl IrisGridView {
             card.append(&overlay);
             card.append(&footer);
 
+            let long_press = gtk::GestureLongPress::new();
+            let lp_cb = Rc::clone(&long_press_cb_setup);
+            let cell_for_lp = Rc::clone(&target_state_cell);
+            long_press.connect_pressed(move |gesture, _, _| {
+                let (asset_id, _) = cell_for_lp.get();
+                if asset_id != 0 {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    lp_cb(asset_id);
+                }
+            });
+            card.add_controller(long_press);
+
             cards_setup.borrow_mut().push(card.downgrade());
             list_item.set_child(Some(&card));
         });
@@ -242,6 +260,7 @@ impl IrisGridView {
         let status_targets_bind = Rc::clone(&bound_status_targets);
         let is_scrolling_bind = Rc::clone(&is_scrolling);
         let deferred_bind = Rc::clone(&deferred_raw);
+        let eval_mode_bind = Rc::clone(&evaluation_mode);
         let tx_bind = thumb_tx.clone();
 
         factory.connect_bind(move |_, item| {
@@ -304,6 +323,7 @@ impl IrisGridView {
 
             let refresh_visuals = {
                 let status_cell = status_cell_opt.clone();
+                let eval_mode = Rc::clone(&eval_mode_bind);
                 move |po: &PhotoObject,
                       c: &gtk::Box,
                       pic: &gtk::Picture,
@@ -328,6 +348,7 @@ impl IrisGridView {
                             stars_lbl: sl,
                         },
                         po,
+                        eval_mode.get(),
                     );
                 }
             };
@@ -400,6 +421,7 @@ impl IrisGridView {
                 let tsp = target_spin.clone();
                 let sl = stars_lbl.clone();
                 let cell = status_cell_opt.clone();
+                let eval_mode = Rc::clone(&eval_mode_bind);
                 move |p: &PhotoObject, _: &glib::ParamSpec| {
                     let backed =
                         TargetSyncState::from_u8(p.target_sync_state()) == TargetSyncState::Copied;
@@ -417,6 +439,7 @@ impl IrisGridView {
                             stars_lbl: &sl,
                         },
                         p,
+                        eval_mode.get(),
                     );
                 }
             };
@@ -567,6 +590,7 @@ impl IrisGridView {
             scrolled,
             grid_view,
             card_size,
+            evaluation_mode,
             cards,
             thumb_pool,
             active_pictures,
@@ -575,6 +599,19 @@ impl IrisGridView {
             handlers,
             deferred_raw,
             thumb_tx,
+        }
+    }
+
+    pub fn set_evaluation_mode(&self, enabled: bool) {
+        self.evaluation_mode.set(enabled);
+        let bound_pos: Vec<PhotoObject> = self
+            .handlers
+            .borrow()
+            .values()
+            .map(|(po, _, _)| po.clone())
+            .collect();
+        for po in bound_pos {
+            po.notify("target-sync-state");
         }
     }
 
@@ -656,7 +693,11 @@ impl IrisGridView {
     }
 }
 
-pub fn apply_culling_visuals(w: CardStatusWidgets<'_>, photo_obj: &PhotoObject) {
+pub fn apply_culling_visuals(
+    w: CardStatusWidgets<'_>,
+    photo_obj: &PhotoObject,
+    evaluation_mode: bool,
+) {
     w.card.remove_css_class("iris-card-picked");
     w.card.remove_css_class("iris-card-rejected");
     w.pick_sym.remove_css_class("iris-status-sym-picked");
@@ -664,7 +705,11 @@ pub fn apply_culling_visuals(w: CardStatusWidgets<'_>, photo_obj: &PhotoObject) 
     w.target_sym.remove_css_class("iris-status-sym-picked");
     w.target_sym.remove_css_class("iris-status-sym-error");
 
-    let pick = PickFlag::from_u8(photo_obj.pick_flag());
+    let pick = if evaluation_mode {
+        PickFlag::from_u8(photo_obj.pick_flag())
+    } else {
+        PickFlag::None
+    };
     let sync = TargetSyncState::from_u8(photo_obj.target_sync_state());
 
     match pick {
@@ -721,7 +766,11 @@ pub fn apply_culling_visuals(w: CardStatusWidgets<'_>, photo_obj: &PhotoObject) 
     w.status_pill
         .set_visible(pick != PickFlag::None || sync != TargetSyncState::NotCopied);
 
-    let r = photo_obj.rating().min(5);
+    let r = if evaluation_mode {
+        photo_obj.rating().min(5)
+    } else {
+        0
+    };
     if r > 0 {
         w.stars_lbl.set_text(&"★".repeat(r as usize));
         w.stars_lbl.set_visible(true);

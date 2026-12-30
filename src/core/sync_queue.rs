@@ -69,6 +69,7 @@ struct XmpWriteTask {
 struct CopyTask {
     asset: PhotoAsset,
     include_jpg: bool,
+    write_xmp: bool,
     previous_meta: CullingMetadata,
     latest_meta: CullingMetadata,
     record_combined_undo: bool,
@@ -151,10 +152,12 @@ impl IoSyncQueue {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn enqueue_copy(
         &self,
         asset: PhotoAsset,
         include_jpg: bool,
+        write_xmp: bool,
         previous_meta: CullingMetadata,
         latest_meta: CullingMetadata,
         record_combined_undo: bool,
@@ -176,6 +179,7 @@ impl IoSyncQueue {
             state.copy_queue.push_back(CopyTask {
                 asset,
                 include_jpg,
+                write_xmp,
                 previous_meta,
                 latest_meta,
                 record_combined_undo,
@@ -461,6 +465,7 @@ fn handle_copy_task(
     match copy_single_asset_to_target_verified(
         &task.asset,
         task.include_jpg,
+        task.write_xmp,
         task.latest_meta,
         &task.dest_dir,
         &is_cancelled,
@@ -556,6 +561,7 @@ mod tests {
         queue.enqueue_copy(
             asset.clone(),
             false,
+            true,
             CullingMetadata::default(),
             final_meta,
             true,
@@ -632,6 +638,7 @@ mod tests {
         queue.enqueue_copy(
             asset1,
             false,
+            true,
             CullingMetadata::default(),
             meta,
             true,
@@ -640,6 +647,7 @@ mod tests {
         queue.enqueue_copy(
             asset2,
             false,
+            true,
             CullingMetadata::default(),
             meta,
             true,

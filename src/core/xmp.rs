@@ -1,16 +1,33 @@
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
 use crate::core::types::{CullingMetadata, IrisError, IrisResult, PhotoAsset, PickFlag};
 
+/// Upper bound for `.xmp` sidecar files to prevent memory exhaustion on malformed/untrusted files.
+const MAX_XMP_FILE_BYTES: u64 = 2 * 1024 * 1024;
+static XMP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn read_bounded_xmp_string(path: &Path) -> IrisResult<String> {
+    let meta = fs::metadata(path)?;
+    if meta.len() > MAX_XMP_FILE_BYTES {
+        return Err(IrisError::Xmp(format!(
+            "XMP sidecar exceeds max size ({} bytes > {MAX_XMP_FILE_BYTES}): {}",
+            meta.len(),
+            path.display()
+        )));
+    }
+    Ok(fs::read_to_string(path)?)
+}
+
 /// Reads `xmp:Rating` and `digiKam:PickLabel` from an `.xmp` sidecar file.
 /// Supports both XML attribute form (`xmp:Rating="4"`) and element form (`<xmp:Rating>4</xmp:Rating>`).
 pub fn read_xmp(path: &Path) -> IrisResult<CullingMetadata> {
-    let content = fs::read_to_string(path)?;
+    let content = read_bounded_xmp_string(path)?;
     parse_xmp_str(&content)
 }
 
@@ -100,15 +117,29 @@ pub fn write_xml_atomic_to_path(target_path: &Path, updated_xml: &str) -> IrisRe
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("sidecar.xmp");
-    let tmp_path = parent.join(format!(".{file_name}.iris-tmp"));
+    let pid = std::process::id();
+    let seq = XMP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.iris-tmp-{pid}-{seq}"));
 
-    {
-        let mut f = File::create(&tmp_path)?;
+    let write_res = (|| -> IrisResult<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         f.write_all(updated_xml.as_bytes())?;
         f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
-    fs::rename(&tmp_path, target_path)?;
+    if let Err(err) = fs::rename(&tmp_path, target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -129,7 +160,7 @@ pub fn write_xmp_atomic(asset: &PhotoAsset, metadata: CullingMetadata) -> IrisRe
     };
 
     let existing_xml = if target_path.exists() {
-        Some(fs::read_to_string(&target_path)?)
+        Some(read_bounded_xmp_string(&target_path)?)
     } else {
         None
     };

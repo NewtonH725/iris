@@ -1,6 +1,8 @@
 use std::fmt::Write as FmtWrite;
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -181,6 +183,8 @@ impl DiskThumbnailCache {
 
         if !dir.exists() {
             fs::create_dir_all(dir)?;
+            #[cfg(unix)]
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
         }
 
         let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);

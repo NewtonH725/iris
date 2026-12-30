@@ -41,6 +41,7 @@ impl ZoomState {
 }
 
 type ZoomCallback = Rc<dyn Fn(ZoomState)>;
+type ActionCallback = Rc<dyn Fn()>;
 
 #[derive(Default)]
 struct CanvasState {
@@ -55,10 +56,17 @@ struct CanvasState {
     last_allocated: (i32, i32),
     press_start: Option<(f64, f64)>,
     is_dragging: bool,
+    suppress_next_click: bool,
     drag_start_pan: (f64, f64),
     cursor_pos: (f64, f64),
     pinch_base_scale: f64,
+    swipe_offset_y: f64,
     on_zoom_changed: Option<ZoomCallback>,
+    on_swipe_prev: Option<ActionCallback>,
+    on_swipe_next: Option<ActionCallback>,
+    on_swipe_backup: Option<ActionCallback>,
+    on_swipe_remove_backup: Option<ActionCallback>,
+    on_single_tap: Option<ActionCallback>,
 }
 
 mod imp {
@@ -173,7 +181,13 @@ mod imp {
             let draw_w = img_w * lscale;
             let draw_h = img_h * lscale;
             let origin_x = (w - draw_w) * 0.5 + pan_x;
-            let origin_y = (h - draw_h) * 0.5 + pan_y;
+            let origin_y = (h - draw_h) * 0.5
+                + pan_y
+                + if matches!(mode, ZoomMode::Fit) {
+                    state.swipe_offset_y
+                } else {
+                    0.0
+                };
 
             let filter = if scale < 1.0 {
                 gsk::ScalingFilter::Trilinear
@@ -212,16 +226,27 @@ impl IrisCanvas {
 
     /// Uploads a `DecodedImage` into a GPU-backed `gdk::MemoryTexture` and resets zoom to `Fit`.
     pub fn set_image(&self, decoded: &DecodedImage) {
-        self.set_image_internal(decoded, false);
+        self.set_image_internal(decoded, false, false);
+    }
+
+    /// Replaces an active placeholder with the full-resolution preview, preserving any zoom/pan
+    /// the user already applied while viewing the placeholder.
+    pub fn replace_placeholder_with_full(&self, decoded: &DecodedImage) {
+        self.set_image_internal(decoded, false, true);
     }
 
     /// Uploads a fast thumbnail placeholder into a GPU-backed `gdk::MemoryTexture` in `ZoomMode::Fit`
     /// while the full-resolution preview decodes in the background.
     pub fn set_placeholder_image(&self, decoded: &DecodedImage) {
-        self.set_image_internal(decoded, true);
+        self.set_image_internal(decoded, true, false);
     }
 
-    fn set_image_internal(&self, decoded: &DecodedImage, is_placeholder: bool) {
+    fn set_image_internal(
+        &self,
+        decoded: &DecodedImage,
+        is_placeholder: bool,
+        preserve_zoom: bool,
+    ) {
         let Some(tex) = crate::ui::grid_view::texture_from_decoded(decoded)
             .and_then(|t| t.downcast::<gdk::MemoryTexture>().ok())
         else {
@@ -231,18 +256,53 @@ impl IrisCanvas {
             return;
         };
 
+        let w = self.width() as f64;
+        let h = self.height() as f64;
+        let sf = self.scale_factor().max(1) as f64;
+
         {
             let mut st = self.imp().state.borrow_mut();
             if let Some(id) = st.hold_timer.take() {
                 id.remove();
             }
+            let next_zoom_mode = if preserve_zoom && st.is_placeholder && st.img_width > 0 {
+                match st.zoom_mode {
+                    Some(ZoomMode::Custom {
+                        scale,
+                        pan_x,
+                        pan_y,
+                    }) if decoded.width > 0 && decoded.height > 0 && w > 0.0 && h > 0.0 => {
+                        let ratio = st.img_width as f64 / decoded.width as f64;
+                        let new_scale = (scale * ratio).clamp(MIN_ZOOM_SCALE, MAX_ZOOM_SCALE);
+                        let lscale = new_scale / sf;
+                        let (nx, ny) = clamp_pan(
+                            pan_x,
+                            pan_y,
+                            w,
+                            h,
+                            decoded.width as f64 * lscale,
+                            decoded.height as f64 * lscale,
+                        );
+                        Some(ZoomMode::Custom {
+                            scale: new_scale,
+                            pan_x: nx,
+                            pan_y: ny,
+                        })
+                    }
+                    _ => Some(ZoomMode::Fit),
+                }
+            } else {
+                Some(ZoomMode::Fit)
+            };
+
             st.texture = Some(tex);
             st.img_width = decoded.width;
             st.img_height = decoded.height;
             st.is_placeholder = is_placeholder;
-            st.zoom_mode = Some(ZoomMode::Fit);
+            st.zoom_mode = next_zoom_mode;
             st.hold_prev_mode = None;
             st.is_dragging = false;
+            st.swipe_offset_y = 0.0;
         }
 
         self.notify_zoom_changed();
@@ -277,6 +337,26 @@ impl IrisCanvas {
 
     pub fn connect_zoom_changed<F: Fn(ZoomState) + 'static>(&self, cb: F) {
         self.imp().state.borrow_mut().on_zoom_changed = Some(Rc::new(cb));
+    }
+
+    pub fn connect_swipe_prev<F: Fn() + 'static>(&self, cb: F) {
+        self.imp().state.borrow_mut().on_swipe_prev = Some(Rc::new(cb));
+    }
+
+    pub fn connect_swipe_next<F: Fn() + 'static>(&self, cb: F) {
+        self.imp().state.borrow_mut().on_swipe_next = Some(Rc::new(cb));
+    }
+
+    pub fn connect_swipe_backup<F: Fn() + 'static>(&self, cb: F) {
+        self.imp().state.borrow_mut().on_swipe_backup = Some(Rc::new(cb));
+    }
+
+    pub fn connect_swipe_remove_backup<F: Fn() + 'static>(&self, cb: F) {
+        self.imp().state.borrow_mut().on_swipe_remove_backup = Some(Rc::new(cb));
+    }
+
+    pub fn connect_single_tap<F: Fn() + 'static>(&self, cb: F) {
+        self.imp().state.borrow_mut().on_single_tap = Some(Rc::new(cb));
     }
 
     pub fn zoom_state(&self) -> ZoomState {
@@ -526,6 +606,7 @@ impl IrisCanvas {
                 }
                 st.press_start = Some((x, y));
                 st.is_dragging = false;
+                st.suppress_next_click = false;
                 st.drag_start_pan = match st.zoom_mode.unwrap_or(ZoomMode::Fit) {
                     ZoomMode::Fit => (0.0, 0.0),
                     ZoomMode::Custom { pan_x, pan_y, .. } => (pan_x, pan_y),
@@ -550,7 +631,11 @@ impl IrisCanvas {
                                 && matches!(st.zoom_mode.unwrap_or(ZoomMode::Fit), ZoomMode::Fit)
                         };
                         if should_enter_hold {
-                            c.imp().state.borrow_mut().hold_prev_mode = Some(ZoomMode::Fit);
+                            {
+                                let mut st = c.imp().state.borrow_mut();
+                                st.hold_prev_mode = Some(ZoomMode::Fit);
+                                st.suppress_next_click = true;
+                            }
                             c.zoom_to_scale_at(1.0, x, y);
                             let mut st = c.imp().state.borrow_mut();
                             if let Some(ZoomMode::Custom { pan_x, pan_y, .. }) = st.zoom_mode {
@@ -576,6 +661,7 @@ impl IrisCanvas {
                 let mut st = c.imp().state.borrow_mut();
                 if ox.hypot(oy) > 4.0 {
                     st.is_dragging = true;
+                    st.suppress_next_click = true;
                 }
                 let img_w = st.img_width as f64;
                 let img_h = st.img_height as f64;
@@ -610,16 +696,13 @@ impl IrisCanvas {
             let Some(c) = canvas_weak.upgrade() else {
                 return;
             };
-            let (prev_hold, was_dragging, press_start) = {
+            let prev_hold = {
                 let mut st = c.imp().state.borrow_mut();
                 if let Some(id) = st.hold_timer.take() {
                     id.remove();
                 }
-                (
-                    st.hold_prev_mode.take(),
-                    st.is_dragging,
-                    st.press_start.take(),
-                )
+                let _ = st.press_start.take();
+                st.hold_prev_mode.take()
             };
 
             if let Some(prev) = prev_hold {
@@ -628,22 +711,110 @@ impl IrisCanvas {
                 }
                 c.notify_zoom_changed();
                 c.queue_draw();
-            } else if !was_dragging {
-                if let Some((px, py)) = press_start {
-                    let is_fit = matches!(
-                        c.imp().state.borrow().zoom_mode.unwrap_or(ZoomMode::Fit),
-                        ZoomMode::Fit
-                    );
-                    if is_fit {
-                        c.zoom_to_scale_at(1.0, px, py);
-                    } else {
-                        c.set_fit();
-                    }
-                }
             }
         });
 
         self.add_controller(drag);
+
+        // Single tap (toggle overlays in fullscreen) + Double tap/click (Fit <-> 100%)
+        let click = gtk::GestureClick::new();
+        click.set_button(1);
+        let canvas_weak = self.downgrade();
+        click.connect_released(move |_, n_press, x, y| {
+            let Some(c) = canvas_weak.upgrade() else {
+                return;
+            };
+            let (has_tex, suppressed, single_cb) = {
+                let mut st = c.imp().state.borrow_mut();
+                let sup = st.suppress_next_click;
+                st.suppress_next_click = false;
+                (st.texture.is_some(), sup, st.on_single_tap.clone())
+            };
+            if !has_tex || suppressed {
+                return;
+            }
+            if n_press == 2 {
+                let is_fit = matches!(
+                    c.imp().state.borrow().zoom_mode.unwrap_or(ZoomMode::Fit),
+                    ZoomMode::Fit
+                );
+                if is_fit {
+                    c.zoom_to_scale_at(1.0, x, y);
+                } else {
+                    c.set_fit();
+                }
+            } else if n_press == 1 {
+                if let Some(cb) = single_cb {
+                    cb();
+                }
+            }
+        });
+        self.add_controller(click);
+
+        // Touchscreen-only swipe gestures in Fit mode (vertical: backup/remove, horizontal: prev/next)
+        let touch_swipe = gtk::GestureDrag::new();
+        touch_swipe.set_touch_only(true);
+        let canvas_weak = self.downgrade();
+        touch_swipe.connect_drag_update(move |_, ox, oy| {
+            let Some(c) = canvas_weak.upgrade() else {
+                return;
+            };
+            let mut redraw = false;
+            {
+                let mut st = c.imp().state.borrow_mut();
+                if matches!(st.zoom_mode.unwrap_or(ZoomMode::Fit), ZoomMode::Fit)
+                    && oy.abs() > ox.abs() * 1.5
+                {
+                    st.swipe_offset_y = (oy * 0.22).clamp(-32.0, 32.0);
+                    redraw = true;
+                } else if st.swipe_offset_y != 0.0 {
+                    st.swipe_offset_y = 0.0;
+                    redraw = true;
+                }
+            }
+            if redraw {
+                c.queue_draw();
+            }
+        });
+        let canvas_weak = self.downgrade();
+        touch_swipe.connect_drag_end(move |_, ox, oy| {
+            let Some(c) = canvas_weak.upgrade() else {
+                return;
+            };
+            let (is_fit, cb_backup, cb_remove, cb_next, cb_prev) = {
+                let mut st = c.imp().state.borrow_mut();
+                st.swipe_offset_y = 0.0;
+                (
+                    matches!(st.zoom_mode.unwrap_or(ZoomMode::Fit), ZoomMode::Fit),
+                    st.on_swipe_backup.clone(),
+                    st.on_swipe_remove_backup.clone(),
+                    st.on_swipe_next.clone(),
+                    st.on_swipe_prev.clone(),
+                )
+            };
+            c.queue_draw();
+            if !is_fit {
+                return;
+            }
+            if oy < -56.0 && oy.abs() > ox.abs() * 1.5 {
+                if let Some(cb) = cb_backup {
+                    cb();
+                }
+            } else if oy > 56.0 && oy.abs() > ox.abs() * 1.5 {
+                if let Some(cb) = cb_remove {
+                    cb();
+                }
+            } else if ox < -56.0 && ox.abs() > oy.abs() * 1.25 {
+                if let Some(cb) = cb_next {
+                    cb();
+                }
+            } else if ox > 56.0 && ox.abs() > oy.abs() * 1.25 {
+                if let Some(cb) = cb_prev {
+                    cb();
+                }
+            }
+        });
+        self.add_controller(touch_swipe);
 
         // Mouse wheel zoom centered on cursor
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
@@ -703,10 +874,19 @@ impl IrisCanvas {
         pinch.connect_scale_changed(move |gesture, delta| {
             if let Some(c) = canvas_weak.upgrade() {
                 let base = c.imp().state.borrow().pinch_base_scale;
+                let fit_s = c.fit_scale();
+                let mut next_scale = base * delta;
+                if next_scale <= fit_s * 1.05 && delta < 1.0 {
+                    c.set_fit();
+                    return;
+                }
+                if (next_scale - 1.0).abs() < 0.04 {
+                    next_scale = 1.0;
+                }
                 let (cx, cy) = gesture
                     .bounding_box_center()
                     .unwrap_or((c.width() as f64 * 0.5, c.height() as f64 * 0.5));
-                c.zoom_to_scale_at(base * delta, cx, cy);
+                c.zoom_to_scale_at(next_scale, cx, cy);
             }
         });
         self.add_controller(pinch);

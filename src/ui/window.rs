@@ -23,7 +23,10 @@ use crate::core::decoder::{
     scale_thumbnail_from_decoded, SHARED_THUMB_DECODE_EDGE,
 };
 use crate::core::disk_cache::ClearCacheStats;
-use crate::core::scanner::{read_xmp_batch_stream, scan_path_fast, SortOrder};
+use crate::core::scanner::{
+    read_xmp_batch_stream, relative_parent_display, scan_path_fast, sort_assets_with_direction,
+    SortOrder,
+};
 use crate::core::sync_queue::{IoSyncQueue, SyncQueueEvent};
 use crate::core::target_matcher::{list_target_entries, match_assets_against_target};
 use crate::core::thumb_pool::ThumbnailWorkerPool;
@@ -32,16 +35,19 @@ use crate::core::types::{
     TargetFileRef, TargetSyncState,
 };
 use crate::ui::canvas::IrisCanvas;
+use crate::ui::culling_dock::{CullingDockCallbacks, FloatingCullingDock};
 use crate::ui::exif_panel::{apply_kind_badge, format_exif_pill, ExifPanel};
 use crate::ui::filmstrip::IrisFilmstrip;
 use crate::ui::grid_view::IrisGridView;
 use crate::ui::guide_dialog::create_and_present_guide_dialog;
 use crate::ui::photo_object::PhotoObject;
+use crate::ui::settings_dialog::{show_settings_dialog, SettingsDialogCallbacks};
 use crate::ui::shortcuts_dialog::show_shortcuts_dialog;
 use crate::ui::update_dialog::{spawn_manual_update_check, spawn_update_check};
 use crate::ui::zoom_bar::IrisZoomBar;
 
 const SPINNER_DELAY_MS: u64 = 120;
+const GESTURE_FEEDBACK_MS: u64 = 1200;
 const FULLSCREEN_HIDE_MS: u64 = 2000;
 const FULLSCREEN_AUTOHIDE_DELAY: Duration = Duration::from_secs(5);
 const TOP_EDGE_TRIGGER_PX: f64 = 6.0;
@@ -121,8 +127,6 @@ impl FilterCounts {
     fn count_for(&self, mode: FilterMode) -> usize {
         match mode {
             FilterMode::All => self.all,
-            FilterMode::PickedOnly => self.picked_only,
-            FilterMode::HideRejected => self.hide_rejected,
             FilterMode::MinRating(1) => self.min_rating_1,
             FilterMode::MinRating(3) => self.min_rating_3,
             FilterMode::MinRating(5) => self.rating_5,
@@ -135,8 +139,6 @@ impl FilterCounts {
 enum FilterMode {
     #[default]
     All,
-    PickedOnly,
-    HideRejected,
     MinRating(u8),
 }
 
@@ -144,8 +146,6 @@ impl FilterMode {
     fn label(self) -> &'static str {
         match self {
             Self::All => "Tutte",
-            Self::PickedOnly => "Solo Picked",
-            Self::HideRejected => "Nascondi Scartate",
             Self::MinRating(1) => "★ ≥ 1",
             Self::MinRating(2) => "★ ≥ 2",
             Self::MinRating(3) => "★ ≥ 3",
@@ -170,10 +170,15 @@ struct ExtendedMetaMsg {
 
 struct WindowState {
     folder: Option<PathBuf>,
+    last_opened_folder: Option<PathBuf>,
     selected_target_dir: Option<PathBuf>,
     copy_include_jpg: bool,
     auto_advance_on_pick: bool,
-    quick_cull_mode: bool,
+    evaluation_mode: bool,
+    pending_xmp_hydration: bool,
+    filmstrip_open: bool,
+    sort_order: SortOrder,
+    sort_descending: bool,
     store: gio::ListStore,
     filter: gtk::CustomFilter,
     filter_model: gtk::FilterListModel,
@@ -187,6 +192,7 @@ struct WindowState {
     extended_tx: async_channel::Sender<ExtendedMetaMsg>,
     io_queue: Option<IoSyncQueue>,
     user_modified_asset_ids: HashSet<usize>,
+    cancelled_copy_asset_ids: HashSet<usize>,
     open_folder_epoch: u64,
     xmp_hydration_epoch: u64,
     target_scan_epoch: u64,
@@ -196,6 +202,7 @@ struct WindowState {
     target_queue_pending_count: usize,
     active_decode_asset_id: Option<usize>,
     spinner_timer: Option<glib::SourceId>,
+    feedback_timer: Option<glib::SourceId>,
     fullscreen_timer: Option<glib::SourceId>,
     headerbar_hide_timer: Option<glib::SourceId>,
     is_pointer_in_header: bool,
@@ -206,6 +213,7 @@ struct WindowState {
     toast_overlay: Option<adw::ToastOverlay>,
     split_view: Option<adw::OverlaySplitView>,
     stack: Option<gtk::Stack>,
+    reopen_last_btn: Option<gtk::Button>,
     canvas: Option<IrisCanvas>,
     grid_view: Option<Rc<IrisGridView>>,
     filmstrip: Option<Rc<IrisFilmstrip>>,
@@ -214,14 +222,12 @@ struct WindowState {
     title_label: Option<gtk::Label>,
     counter_label: Option<gtk::Label>,
     kind_badge: Option<gtk::Label>,
+    zoom_pill_btn: Option<gtk::Button>,
     zoom_pill: Option<gtk::Label>,
-    quick_target_btn: Option<gtk::Button>,
-    quick_target_label: Option<gtk::Label>,
     queue_pill: Option<gtk::Box>,
     queue_spinner: Option<gtk::Spinner>,
     queue_label: Option<gtk::Label>,
-    auto_advance_btn: Option<gtk::Button>,
-    quick_exit_btn: Option<gtk::Button>,
+    undo_header_btn: Option<gtk::Button>,
     sidebar_btn: Option<gtk::ToggleButton>,
     app_menu_btn: Option<gtk::MenuButton>,
     filter_menu_btn: Option<gtk::MenuButton>,
@@ -234,15 +240,21 @@ struct WindowState {
     batch_auto_advance_btn: Option<gtk::Button>,
     batch_remove_target_btn: Option<gtk::Button>,
     batch_retry_btn: Option<gtk::Button>,
+    batch_stars3_btn: Option<gtk::Button>,
     thumb_scale: Option<gtk::Scale>,
     zoom_bar: Option<Rc<IrisZoomBar>>,
+    culling_dock: Option<Rc<FloatingCullingDock>>,
     grid_toggle_btn: Option<gtk::ToggleButton>,
-    filmstrip_toggle_btn: Option<gtk::ToggleButton>,
-    pill_box: Option<gtk::Box>,
-    pill_pick_btn: Option<gtk::Button>,
-    pill_pick_badge: Option<gtk::Label>,
-    pill_star_btns: Vec<gtk::Button>,
-    exif_pill: Option<gtk::Label>,
+    exif_micro_pill_btn: Option<gtk::Button>,
+    exif_micro_pill_lbl: Option<gtk::Label>,
+    top_backup_badge: Option<gtk::Box>,
+    top_backup_badge_icon: Option<gtk::Image>,
+    top_backup_badge_spin: Option<gtk::Spinner>,
+    top_backup_badge_lbl: Option<gtk::Label>,
+    feedback_badge: Option<gtk::Box>,
+    feedback_badge_icon: Option<gtk::Image>,
+    feedback_badge_lbl: Option<gtk::Label>,
+    grid_reveal_topbar_btn: Option<gtk::Button>,
     prev_btn: Option<gtk::Button>,
     next_btn: Option<gtk::Button>,
     spinner_box: Option<gtk::Box>,
@@ -263,10 +275,15 @@ impl Default for WindowState {
         let (extended_tx, _) = async_channel::unbounded();
         Self {
             folder: None,
+            last_opened_folder: None,
             selected_target_dir: None,
             copy_include_jpg: true,
             auto_advance_on_pick: false,
-            quick_cull_mode: false,
+            evaluation_mode: false,
+            pending_xmp_hydration: false,
+            filmstrip_open: true,
+            sort_order: SortOrder::NaturalName,
+            sort_descending: false,
             store,
             filter,
             filter_model,
@@ -280,6 +297,7 @@ impl Default for WindowState {
             extended_tx,
             io_queue: None,
             user_modified_asset_ids: HashSet::new(),
+            cancelled_copy_asset_ids: HashSet::new(),
             open_folder_epoch: 0,
             xmp_hydration_epoch: 0,
             target_scan_epoch: 0,
@@ -289,6 +307,7 @@ impl Default for WindowState {
             target_queue_pending_count: 0,
             active_decode_asset_id: None,
             spinner_timer: None,
+            feedback_timer: None,
             fullscreen_timer: None,
             headerbar_hide_timer: None,
             is_pointer_in_header: false,
@@ -299,6 +318,7 @@ impl Default for WindowState {
             toast_overlay: None,
             split_view: None,
             stack: None,
+            reopen_last_btn: None,
             canvas: None,
             grid_view: None,
             filmstrip: None,
@@ -307,14 +327,12 @@ impl Default for WindowState {
             title_label: None,
             counter_label: None,
             kind_badge: None,
+            zoom_pill_btn: None,
             zoom_pill: None,
-            quick_target_btn: None,
-            quick_target_label: None,
             queue_pill: None,
             queue_spinner: None,
             queue_label: None,
-            auto_advance_btn: None,
-            quick_exit_btn: None,
+            undo_header_btn: None,
             sidebar_btn: None,
             app_menu_btn: None,
             filter_menu_btn: None,
@@ -327,15 +345,21 @@ impl Default for WindowState {
             batch_auto_advance_btn: None,
             batch_remove_target_btn: None,
             batch_retry_btn: None,
+            batch_stars3_btn: None,
             thumb_scale: None,
             zoom_bar: None,
+            culling_dock: None,
             grid_toggle_btn: None,
-            filmstrip_toggle_btn: None,
-            pill_box: None,
-            pill_pick_btn: None,
-            pill_pick_badge: None,
-            pill_star_btns: Vec::new(),
-            exif_pill: None,
+            exif_micro_pill_btn: None,
+            exif_micro_pill_lbl: None,
+            top_backup_badge: None,
+            top_backup_badge_icon: None,
+            top_backup_badge_spin: None,
+            top_backup_badge_lbl: None,
+            feedback_badge: None,
+            feedback_badge_icon: None,
+            feedback_badge_lbl: None,
+            grid_reveal_topbar_btn: None,
             prev_btn: None,
             next_btn: None,
             spinner_box: None,
@@ -408,10 +432,14 @@ impl IrisWindow {
 
     /// Scans a file or directory (recursively) and populates the shared reactive `ListStore`.
     pub fn open_path(&self, path: PathBuf) {
-        let (selected_target_dir, open_epoch) = {
+        let (selected_target_dir, sort_order, open_epoch) = {
             let mut st = self.imp().state.borrow_mut();
             st.open_folder_epoch = st.open_folder_epoch.wrapping_add(1);
-            (st.selected_target_dir.clone(), st.open_folder_epoch)
+            (
+                st.selected_target_dir.clone(),
+                st.sort_order,
+                st.open_folder_epoch,
+            )
         };
         let excluded_target_dir = if path.is_dir() {
             resolve_configured_target_dir(Some(&path), selected_target_dir.as_deref())
@@ -420,11 +448,7 @@ impl IrisWindow {
         };
         let (tx, rx) = async_channel::bounded::<IrisResult<crate::core::scanner::ScanResult>>(1);
         std::thread::spawn(move || {
-            let res = scan_path_fast(
-                &path,
-                SortOrder::NaturalName,
-                excluded_target_dir.as_deref(),
-            );
+            let res = scan_path_fast(&path, sort_order, excluded_target_dir.as_deref());
             let _ = tx.send_blocking(res);
         });
 
@@ -434,7 +458,7 @@ impl IrisWindow {
                 return;
             };
             match rx.recv().await {
-                Ok(Ok(scan)) => {
+                Ok(Ok(mut scan)) => {
                     if win.imp().state.borrow().open_folder_epoch != open_epoch {
                         return;
                     }
@@ -444,12 +468,35 @@ impl IrisWindow {
                         );
                         return;
                     }
+                    let sort_desc = win.imp().state.borrow().sort_descending;
+                    if sort_desc {
+                        let selected_id = scan
+                            .selected_index
+                            .and_then(|idx| scan.assets.get(idx))
+                            .map(|a| a.id);
+                        scan.assets.reverse();
+                        if let Some(id) = selected_id {
+                            scan.selected_index = scan.assets.iter().position(|a| a.id == id);
+                        }
+                    }
                     let start_idx = scan.selected_index.unwrap_or(0) as u32;
                     let counts = FilterCounts::from_assets(&scan.assets);
                     let objects: Vec<PhotoObject> =
                         scan.assets.iter().map(PhotoObject::from_asset).collect();
+                    let has_multiple = scan.assets.len() > 1;
+                    let scanned_dir = scan.directory.clone();
 
-                    let (store, selection, stack, canvas, hydration_epoch) = {
+                    let (
+                        store,
+                        selection,
+                        stack,
+                        canvas,
+                        filmstrip,
+                        filmstrip_open,
+                        reopen_btn,
+                        eval_mode,
+                        hydration_epoch,
+                    ) = {
                         let mut st = win.imp().state.borrow_mut();
                         if let Some(ref q) = st.io_queue {
                             q.clear_all_pending();
@@ -460,25 +507,51 @@ impl IrisWindow {
                         st.pending_direct_copy_asset_id = None;
                         st.pending_direct_copy_auto_advance = false;
                         st.user_modified_asset_ids.clear();
-                        st.folder = Some(scan.directory);
+                        st.cancelled_copy_asset_ids.clear();
+                        st.folder = Some(scanned_dir.clone());
+                        if scanned_dir.is_dir() {
+                            st.last_opened_folder = Some(scanned_dir.clone());
+                        }
                         st.filter_counts = counts;
                         st.undo.clear();
                         st.thumb_pool.advance_folder_epoch();
                         st.cache.clear();
                         let _ = st.cache.advance_epoch();
                         st.active_decode_asset_id = None;
+                        st.pending_xmp_hydration =
+                            !st.evaluation_mode && scan.needs_background_xmp_hydration;
                         (
                             st.store.clone(),
                             st.selection.clone(),
                             st.stack.clone(),
                             st.canvas.clone(),
+                            st.filmstrip.clone(),
+                            st.filmstrip_open,
+                            st.reopen_last_btn.clone(),
+                            st.evaluation_mode,
                             st.xmp_hydration_epoch,
                         )
                     };
 
+                    if scanned_dir.is_dir() {
+                        let mut cfg = AppConfig::load_or_default();
+                        cfg.last_opened_folder = Some(scanned_dir);
+                        let _ = cfg.save();
+                        if let Some(btn) = reopen_btn {
+                            btn.set_visible(true);
+                        }
+                    }
+
                     // Atomic splice emits a single items-changed notification instead of two resets.
                     store.splice(0, store.n_items(), &objects);
                     win.refresh_filter_menu_counts();
+                    win.update_undo_header_btn();
+
+                    if let Some(fs) = filmstrip {
+                        fs.set_has_multiple_photos(has_multiple);
+                        fs.set_revealed(filmstrip_open);
+                    }
+                    win.update_single_overlay_offsets();
 
                     if let Some(st_widget) = stack {
                         st_widget.set_visible_child_name("single");
@@ -492,7 +565,7 @@ impl IrisWindow {
                         c.grab_focus();
                     }
 
-                    if scan.needs_background_xmp_hydration {
+                    if eval_mode && scan.needs_background_xmp_hydration {
                         win.hydrate_xmp_in_background(scan.assets, hydration_epoch);
                     }
                     win.refresh_target_backup_statuses();
@@ -585,13 +658,14 @@ impl IrisWindow {
             st.decode_tx = decode_tx;
             st.extended_tx = extended_tx;
             st.io_queue = Some(io_queue);
+            st.last_opened_folder = cfg.last_opened_folder.clone();
             st.selected_target_dir = cfg.selected_target_dir.clone();
             st.copy_include_jpg = cfg.copy_include_jpg;
             st.auto_advance_on_pick = cfg.auto_advance_on_pick;
-            st.quick_cull_mode = cfg.quick_cull_mode;
+            st.evaluation_mode = cfg.evaluation_mode;
+            st.filmstrip_open = cfg.filmstrip_open;
             st.auto_hide_headerbar_fullscreen = cfg.auto_hide_headerbar_fullscreen;
-            st.cache
-                .set_extended_metadata_enabled(cfg.exif_panel_open && !cfg.quick_cull_mode);
+            st.cache.set_extended_metadata_enabled(cfg.exif_panel_open);
             (st.selection.clone(), Arc::clone(&st.thumb_pool))
         };
 
@@ -628,6 +702,25 @@ impl IrisWindow {
         open_folder_empty_btn.add_css_class("suggested-action");
         open_folder_empty_btn.set_action_name(Some("win.open-folder"));
 
+        let reopen_last_btn = gtk::Button::builder()
+            .label("Riapri ultima cartella")
+            .build();
+        reopen_last_btn.add_css_class("pill");
+        reopen_last_btn.set_visible(cfg.last_opened_folder.as_ref().is_some_and(|p| p.is_dir()));
+        let win_weak = self.downgrade();
+        reopen_last_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                let folder = win.imp().state.borrow().last_opened_folder.clone();
+                if let Some(path) = folder {
+                    if path.is_dir() {
+                        win.open_path(path);
+                    } else {
+                        win.show_toast("L'ultima cartella non è più disponibile.");
+                    }
+                }
+            }
+        });
+
         let open_file_link_btn = gtk::Button::builder()
             .label("Ispeziona singolo file")
             .build();
@@ -640,6 +733,7 @@ impl IrisWindow {
         let empty_actions = gtk::Box::new(gtk::Orientation::Vertical, 12);
         empty_actions.set_halign(gtk::Align::Center);
         empty_actions.append(&open_folder_empty_btn);
+        empty_actions.append(&reopen_last_btn);
         empty_actions.append(&open_file_link_btn);
 
         let status_page = adw::StatusPage::builder()
@@ -658,7 +752,15 @@ impl IrisWindow {
         canvas.connect_zoom_changed(move |zs| {
             zoom_bar_cb.sync_from_canvas(zs);
             if let Some(win) = win_weak.upgrade() {
-                if let Some(zp) = win.imp().state.borrow().zoom_pill.as_ref() {
+                let (zp_opt, zp_btn_opt, is_grid) = {
+                    let st = win.imp().state.borrow();
+                    (
+                        st.zoom_pill.clone(),
+                        st.zoom_pill_btn.clone(),
+                        win.is_grid_mode(),
+                    )
+                };
+                if let Some(zp) = zp_opt {
                     zp.set_text(&zs.label());
                     if zs.has_image && !zs.is_fit {
                         zp.add_css_class("iris-zoom-pill-active");
@@ -666,10 +768,66 @@ impl IrisWindow {
                         zp.remove_css_class("iris-zoom-pill-active");
                     }
                 }
+                if let Some(btn) = zp_btn_opt {
+                    btn.set_visible(zs.has_image && !zs.is_fit && !is_grid);
+                }
+            }
+        });
+
+        let win_weak = self.downgrade();
+        canvas.connect_swipe_prev(move || {
+            if let Some(win) = win_weak.upgrade() {
+                win.step_asset(-1);
+            }
+        });
+        let win_weak = self.downgrade();
+        canvas.connect_swipe_next(move || {
+            if let Some(win) = win_weak.upgrade() {
+                win.step_asset(1);
+            }
+        });
+        let win_weak = self.downgrade();
+        canvas.connect_swipe_backup(move || {
+            if let Some(win) = win_weak.upgrade() {
+                win.backup_current_to_target();
+            }
+        });
+        let win_weak = self.downgrade();
+        canvas.connect_swipe_remove_backup(move || {
+            if let Some(win) = win_weak.upgrade() {
+                win.remove_current_backup_from_target();
+            }
+        });
+        let win_weak = self.downgrade();
+        canvas.connect_single_tap(move || {
+            if let Some(win) = win_weak.upgrade() {
+                let dock_opt = win.imp().state.borrow().culling_dock.clone();
+                if let Some(dock) = dock_opt {
+                    if dock.is_expanded() {
+                        dock.collapse_immediately();
+                        return;
+                    }
+                }
+                if win.is_fullscreen() || win.imp().state.borrow().is_fullscreen {
+                    win.toggle_fullscreen_overlays();
+                }
             }
         });
 
         let filmstrip = Rc::new(IrisFilmstrip::new(&selection, Arc::clone(&thumb_pool)));
+        filmstrip.set_evaluation_mode(cfg.evaluation_mode);
+        let win_weak = self.downgrade();
+        filmstrip.connect_toggle_requested(move |open| {
+            if let Some(win) = win_weak.upgrade() {
+                win.set_filmstrip_open(open);
+            }
+        });
+        let win_weak = self.downgrade();
+        filmstrip.connect_toggle_sort_direction(move || {
+            if let Some(win) = win_weak.upgrade() {
+                win.toggle_sort_direction();
+            }
+        });
 
         let single_overlay = gtk::Overlay::new();
         single_overlay.set_child(Some(&canvas));
@@ -701,47 +859,110 @@ impl IrisWindow {
             }
         });
 
-        // Bottom floating pill: Pick/Target badge + clickable 5 stars + EXIF summary
-        let pill_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        pill_box.add_css_class("iris-pill-box");
-        pill_box.set_halign(gtk::Align::Center);
-        pill_box.set_valign(gtk::Align::End);
-        pill_box.set_margin_bottom(18);
-        pill_box.set_visible(false);
+        // Top-center Backup badge (visible when Filmstrip is closed and photo is backed up/pending)
+        let top_backup_badge_icon = gtk::Image::from_icon_name("object-select-symbolic");
+        top_backup_badge_icon.set_pixel_size(13);
+        let top_backup_badge_spin = gtk::Spinner::new();
+        top_backup_badge_spin.set_size_request(12, 12);
+        top_backup_badge_spin.set_visible(false);
+        let top_backup_badge_lbl = gtk::Label::new(Some("Backup"));
+        let top_backup_badge = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        top_backup_badge.add_css_class("iris-top-backup-badge");
+        top_backup_badge.set_halign(gtk::Align::Center);
+        top_backup_badge.set_valign(gtk::Align::Start);
+        top_backup_badge.set_margin_top(58);
+        top_backup_badge.append(&top_backup_badge_icon);
+        top_backup_badge.append(&top_backup_badge_spin);
+        top_backup_badge.append(&top_backup_badge_lbl);
+        top_backup_badge.set_visible(false);
 
-        let pill_pick_badge = gtk::Label::new(None);
-        let pill_pick_btn = gtk::Button::new();
-        pill_pick_btn.set_child(Some(&pill_pick_badge));
-        pill_pick_btn.add_css_class("flat");
-        pill_pick_btn.add_css_class("iris-pill-badge-btn");
-        pill_pick_btn.set_focusable(false);
-        pill_pick_btn.set_visible(false);
+        // Transient gesture/backup feedback badge (placed in workspace_overlay so it works in Single + Grid)
+        let feedback_badge_icon = gtk::Image::from_icon_name("object-select-symbolic");
+        feedback_badge_icon.set_pixel_size(18);
+        let feedback_badge_lbl = gtk::Label::new(None);
+        let feedback_badge = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        feedback_badge.add_css_class("iris-feedback-badge");
+        feedback_badge.set_halign(gtk::Align::Center);
+        feedback_badge.set_valign(gtk::Align::Center);
+        feedback_badge.set_can_target(false);
+        feedback_badge.append(&feedback_badge_icon);
+        feedback_badge.append(&feedback_badge_lbl);
+        feedback_badge.set_visible(false);
+
+        // Bottom-left clickable EXIF micro-pill (when EXIF sidebar is closed)
+        let exif_micro_icon = gtk::Image::from_icon_name("info-symbolic");
+        exif_micro_icon.set_pixel_size(14);
+        exif_micro_icon.add_css_class("iris-exif-icon");
+        let exif_micro_pill_lbl = gtk::Label::new(None);
+        exif_micro_pill_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        exif_micro_pill_lbl.set_max_width_chars(42);
+        let exif_micro_inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        exif_micro_inner.append(&exif_micro_icon);
+        exif_micro_inner.append(&exif_micro_pill_lbl);
+        let exif_micro_pill_btn = gtk::Button::new();
+        exif_micro_pill_btn.add_css_class("flat");
+        exif_micro_pill_btn.add_css_class("iris-exif-micro-pill");
+        exif_micro_pill_btn.set_child(Some(&exif_micro_inner));
+        exif_micro_pill_btn.set_halign(gtk::Align::Start);
+        exif_micro_pill_btn.set_valign(gtk::Align::End);
+        exif_micro_pill_btn.set_margin_start(18);
+        exif_micro_pill_btn.set_margin_bottom(136);
+        exif_micro_pill_btn.set_focusable(false);
+        exif_micro_pill_btn.set_tooltip_text(Some("Apri pannello EXIF & Istogramma (I)"));
+        exif_micro_pill_btn.set_visible(false);
         let win_weak = self.downgrade();
-        pill_pick_btn.connect_clicked(move |_| {
+        exif_micro_pill_btn.connect_clicked(move |_| {
             if let Some(win) = win_weak.upgrade() {
-                win.on_pill_badge_clicked();
+                if let Some(split) = win.imp().state.borrow().split_view.as_ref() {
+                    split.set_show_sidebar(true);
+                }
             }
         });
-        pill_box.append(&pill_pick_btn);
 
-        let mut pill_star_btns = Vec::with_capacity(5);
-        let stars_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        for star_val in 1u8..=5 {
-            let btn = gtk::Button::with_label("★");
-            btn.add_css_class("iris-star-btn");
-            let win_weak = self.downgrade();
-            btn.connect_clicked(move |_| {
-                if let Some(win) = win_weak.upgrade() {
-                    win.set_rating_toggle(star_val);
+        // Floating Culling Dock (visible only in Evaluation Mode)
+        let win_weak_r = self.downgrade();
+        let win_weak_t = self.downgrade();
+        let win_weak_tr = self.downgrade();
+        let culling_dock = Rc::new(FloatingCullingDock::new(CullingDockCallbacks {
+            on_set_rating: Box::new(move |star| {
+                if let Some(win) = win_weak_r.upgrade() {
+                    if star == 0 {
+                        win.apply_culling_change(
+                            |mut m| {
+                                m.rating = 0;
+                                m
+                            },
+                            true,
+                        );
+                    } else {
+                        win.set_rating_toggle(star);
+                    }
                 }
-            });
-            stars_box.append(&btn);
-            pill_star_btns.push(btn);
-        }
-        pill_box.append(&stars_box);
-
-        let exif_pill = gtk::Label::new(None);
-        pill_box.append(&exif_pill);
+            }),
+            on_target_action: Box::new(move || {
+                if let Some(win) = win_weak_t.upgrade() {
+                    let is_backed_or_pending = win.current_photo_object().is_some_and(|(_, po)| {
+                        let s = po.target_status();
+                        s.is_backed_up() || s.is_pending()
+                    });
+                    let is_err = win
+                        .current_photo_object()
+                        .is_some_and(|(_, po)| po.target_status().state == TargetSyncState::Error);
+                    if is_err {
+                        win.retry_failed_target_copies();
+                    } else if is_backed_or_pending {
+                        win.remove_current_backup_from_target();
+                    } else {
+                        win.backup_current_to_target();
+                    }
+                }
+            }),
+            on_trash: Box::new(move || {
+                if let Some(win) = win_weak_tr.upgrade() {
+                    win.trash_current_asset();
+                }
+            }),
+        }));
 
         // Spinner pill
         let spinner = gtk::Spinner::new();
@@ -756,12 +977,15 @@ impl IrisWindow {
 
         single_overlay.add_overlay(&prev_btn);
         single_overlay.add_overlay(&next_btn);
-        single_overlay.add_overlay(&pill_box);
+        single_overlay.add_overlay(&top_backup_badge);
+        single_overlay.add_overlay(filmstrip.widget());
+        single_overlay.add_overlay(&exif_micro_pill_btn);
+        single_overlay.add_overlay(culling_dock.widget());
         single_overlay.add_overlay(zoom_bar.widget());
         single_overlay.add_overlay(&spinner_box);
 
-        // Keep centered EXIF/culling pill from overlapping the bottom-right zoom bar on narrow windows.
-        let pill_for_pos = pill_box.clone();
+        // Keep bottom-left EXIF micro-pill from overlapping the bottom-right zoom bar on narrow windows.
+        let pill_for_pos = exif_micro_pill_btn.clone();
         let zoom_for_pos = zoom_bar.widget().clone();
         single_overlay.connect_get_child_position(move |overlay, widget| {
             if widget != pill_for_pos.upcast_ref::<gtk::Widget>() || !zoom_for_pos.is_visible() {
@@ -779,26 +1003,21 @@ impl IrisWindow {
             let zw = zoom_nat.width();
             let margin = 18;
             let gap = 12;
-            let centered_x = (ow - pw) / 2;
+            let bottom_margin = pill_for_pos.margin_bottom();
             let max_right = ow - margin - zw - gap;
-            if centered_x + pw > max_right {
-                let shifted_x = (max_right - pw).max(margin);
-                let y = (oh - margin - ph).max(0);
-                let alloc_w = pw.min((max_right - shifted_x).max(0));
-                Some(gdk::Rectangle::new(shifted_x, y, alloc_w, ph))
+            if margin + pw > max_right {
+                let y = (oh - bottom_margin - ph).max(0);
+                let alloc_w = (max_right - margin).max(0);
+                Some(gdk::Rectangle::new(margin, y, alloc_w, ph))
             } else {
                 None
             }
         });
 
-        let single_container = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        single_overlay.set_vexpand(true);
-        single_container.append(&single_overlay);
-        single_container.append(filmstrip.widget());
-
         // Grid View
         let win_weak_act = self.downgrade();
         let win_weak_rm = self.downgrade();
+        let win_weak_lp = self.downgrade();
         let grid_view = Rc::new(IrisGridView::new(
             &selection,
             thumb_pool,
@@ -812,9 +1031,15 @@ impl IrisWindow {
                     win.request_remove_target_copy(asset_id);
                 }
             },
+            move |asset_id| {
+                if let Some(win) = win_weak_lp.upgrade() {
+                    win.toggle_grid_backup_for_asset(asset_id);
+                }
+            },
         ));
         grid_view.set_thumb_size(cfg.grid_thumb_size as i32);
-        if cfg.filmstrip_open && !cfg.quick_cull_mode {
+        grid_view.set_evaluation_mode(cfg.evaluation_mode);
+        if cfg.filmstrip_open {
             filmstrip.set_revealed(true);
         }
 
@@ -822,11 +1047,35 @@ impl IrisWindow {
         stack.set_transition_type(gtk::StackTransitionType::Crossfade);
         stack.set_transition_duration(120);
         stack.add_named(&status_page, Some("empty"));
-        stack.add_named(&single_container, Some("single"));
+        stack.add_named(&single_overlay, Some("single"));
         stack.add_named(grid_view.widget(), Some("grid"));
         stack.set_visible_child_name("empty");
 
-        // HeaderBar (placed at root above OverlaySplitView so WindowControls are never hidden by sidebar)
+        let grid_reveal_topbar_btn = gtk::Button::from_icon_name("go-down-symbolic");
+        grid_reveal_topbar_btn.add_css_class("flat");
+        grid_reveal_topbar_btn.add_css_class("iris-nav-btn");
+        grid_reveal_topbar_btn.set_halign(gtk::Align::Center);
+        grid_reveal_topbar_btn.set_valign(gtk::Align::Start);
+        grid_reveal_topbar_btn.set_margin_top(10);
+        grid_reveal_topbar_btn.set_focusable(false);
+        grid_reveal_topbar_btn.set_tooltip_text(Some("Mostra barra superiore"));
+        grid_reveal_topbar_btn.set_visible(false);
+        let win_weak = self.downgrade();
+        grid_reveal_topbar_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                win.set_headerbar_revealed(true);
+                if win.is_fullscreen() {
+                    win.schedule_headerbar_hide_timer();
+                }
+            }
+        });
+
+        let workspace_overlay = gtk::Overlay::new();
+        workspace_overlay.set_child(Some(&stack));
+        workspace_overlay.add_overlay(&grid_reveal_topbar_btn);
+        workspace_overlay.add_overlay(&feedback_badge);
+
+        // Clean unified HeaderBar matching IrisTopBar.kt
         let header_bar = adw::HeaderBar::new();
         header_bar.add_css_class("iris-header-overlay");
         header_bar.set_show_start_title_buttons(true);
@@ -842,27 +1091,10 @@ impl IrisWindow {
         open_btn.set_tooltip_text(Some("Apri cartella (Ctrl+O)"));
         open_btn.set_action_name(Some("win.open-folder"));
 
-        let quick_target_label = gtk::Label::new(Some("Target…"));
-        quick_target_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        quick_target_label.set_max_width_chars(20);
-        let quick_target_btn = gtk::Button::new();
-        quick_target_btn.set_child(Some(&quick_target_label));
-        quick_target_btn.add_css_class("flat");
-        quick_target_btn.add_css_class("iris-quick-target-prompt");
-        quick_target_btn.set_focusable(false);
-        quick_target_btn.set_visible(false);
-        quick_target_btn.set_tooltip_text(Some("Seleziona cartella Target"));
-        let win_weak = self.downgrade();
-        quick_target_btn.connect_clicked(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                win.show_select_selected_folder_dialog();
-            }
-        });
-
         let title_label = gtk::Label::new(Some("Iris"));
         title_label.add_css_class("heading");
         title_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-        title_label.set_max_width_chars(24);
+        title_label.set_max_width_chars(26);
 
         let counter_label = gtk::Label::new(None);
         counter_label.add_css_class("dim-label");
@@ -874,12 +1106,25 @@ impl IrisWindow {
 
         let zoom_pill = gtk::Label::new(Some("Fit"));
         zoom_pill.add_css_class("iris-zoom-pill");
-        zoom_pill.set_visible(false);
+        let zoom_pill_btn = gtk::Button::new();
+        zoom_pill_btn.add_css_class("flat");
+        zoom_pill_btn.set_child(Some(&zoom_pill));
+        zoom_pill_btn.set_focusable(false);
+        zoom_pill_btn.set_tooltip_text(Some("Alterna Adatta / 100% (Z)"));
+        zoom_pill_btn.set_visible(false);
+        let win_weak = self.downgrade();
+        zoom_pill_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                if let Some(c) = win.imp().state.borrow().canvas.as_ref() {
+                    c.toggle_fit_100_centered();
+                }
+            }
+        });
 
         let queue_spinner = gtk::Spinner::new();
-        queue_spinner.set_size_request(12, 12);
-        let queue_label = gtk::Label::new(Some("Coda: 0"));
-        let queue_pill = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        queue_spinner.set_size_request(10, 10);
+        let queue_label = gtk::Label::new(Some("0"));
+        let queue_pill = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         queue_pill.add_css_class("iris-queue-pill");
         queue_pill.append(&queue_spinner);
         queue_pill.append(&queue_label);
@@ -887,76 +1132,29 @@ impl IrisWindow {
 
         let left_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         left_box.append(&open_btn);
-        left_box.append(&quick_target_btn);
         left_box.append(&title_label);
         left_box.append(&counter_label);
         left_box.append(&kind_badge);
-        left_box.append(&zoom_pill);
+        left_box.append(&zoom_pill_btn);
         left_box.append(&queue_pill);
         header_bar.pack_start(&left_box);
 
-        // Right HeaderBar controls
-        let auto_advance_btn = gtk::Button::with_label("Auto");
-        auto_advance_btn.add_css_class("flat");
-        auto_advance_btn.add_css_class("iris-quick-pill-idle");
-        auto_advance_btn.set_focusable(false);
-        auto_advance_btn.set_tooltip_text(Some("Auto-Advance dopo Pick (Shift+A)"));
+        // Right HeaderBar controls (matching IrisTopBar.kt)
+        let undo_header_btn = gtk::Button::from_icon_name("edit-undo-symbolic");
+        undo_header_btn.add_css_class("iris-undo-btn");
+        undo_header_btn.set_tooltip_text(Some("Annulla ultima azione (Ctrl+Z)"));
+        undo_header_btn.set_focusable(false);
+        undo_header_btn.set_visible(false);
         let win_weak = self.downgrade();
-        auto_advance_btn.connect_clicked(move |_| {
+        undo_header_btn.connect_clicked(move |_| {
             if let Some(win) = win_weak.upgrade() {
-                win.toggle_auto_advance_on_pick();
-            }
-        });
-
-        let quick_exit_btn = gtk::Button::with_label("Quick");
-        quick_exit_btn.add_css_class("flat");
-        quick_exit_btn.add_css_class("iris-quick-pill");
-        quick_exit_btn.set_focusable(false);
-        quick_exit_btn.set_visible(cfg.quick_cull_mode);
-        quick_exit_btn.set_tooltip_text(Some("Esci da Modalità Quick Cull (Q)"));
-        let win_weak = self.downgrade();
-        quick_exit_btn.connect_clicked(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                win.toggle_quick_cull_mode();
-            }
-        });
-
-        let fullscreen_btn = gtk::Button::from_icon_name("view-fullscreen-symbolic");
-        fullscreen_btn.set_tooltip_text(Some("Schermo intero (F11)"));
-        let win_weak = self.downgrade();
-        fullscreen_btn.connect_clicked(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                win.toggle_fullscreen();
+                win.perform_undo();
             }
         });
 
         let sidebar_btn = gtk::ToggleButton::new();
         sidebar_btn.set_icon_name("info-symbolic");
         sidebar_btn.set_tooltip_text(Some("Pannello EXIF & Istogramma (I)"));
-
-        let filmstrip_toggle_btn = gtk::ToggleButton::new();
-        filmstrip_toggle_btn.set_icon_name("view-continuous-symbolic");
-        filmstrip_toggle_btn.set_active(cfg.filmstrip_open);
-        filmstrip_toggle_btn.set_tooltip_text(Some("Filmstrip in basso (B)"));
-        let win_weak = self.downgrade();
-        filmstrip_toggle_btn.connect_toggled(move |btn| {
-            let Some(win) = win_weak.upgrade() else {
-                return;
-            };
-            let active = btn.is_active();
-            let (fs_opt, quick) = {
-                let st = win.imp().state.borrow();
-                (st.filmstrip.clone(), st.quick_cull_mode)
-            };
-            if let Some(fs) = fs_opt {
-                fs.set_revealed(!quick && active);
-            }
-            let mut cfg = AppConfig::load_or_default();
-            if cfg.filmstrip_open != active {
-                cfg.filmstrip_open = active;
-                let _ = cfg.save();
-            }
-        });
 
         let grid_toggle_btn = gtk::ToggleButton::new();
         grid_toggle_btn.set_icon_name("view-grid-symbolic");
@@ -970,7 +1168,7 @@ impl IrisWindow {
 
         let thumb_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 140.0, 320.0, 10.0);
         thumb_scale.set_value((cfg.grid_thumb_size as f64).clamp(140.0, 320.0));
-        thumb_scale.set_width_request(95);
+        thumb_scale.set_width_request(100);
         thumb_scale.set_draw_value(false);
         thumb_scale.set_tooltip_text(Some("Dimensione miniature (Ctrl +/-)"));
         thumb_scale.set_visible(false);
@@ -984,6 +1182,7 @@ impl IrisWindow {
         });
 
         let (filter_menu_btn, filter_btn_label, filter_mode_btns) = self.build_filter_menu();
+        filter_menu_btn.set_visible(cfg.evaluation_mode);
         let (
             batch_menu_btn,
             batch_dest_label,
@@ -992,25 +1191,24 @@ impl IrisWindow {
             batch_auto_advance_btn,
             batch_remove_target_btn,
             batch_retry_btn,
+            batch_stars3_btn,
         ) = self.build_batch_menu();
+        batch_stars3_btn.set_visible(cfg.evaluation_mode);
         let app_menu_btn = self.build_app_menu();
 
         header_bar.pack_end(&app_menu_btn);
-        header_bar.pack_end(&fullscreen_btn);
-        header_bar.pack_end(&sidebar_btn);
         header_bar.pack_end(&batch_menu_btn);
         header_bar.pack_end(&filter_menu_btn);
-        header_bar.pack_end(&filmstrip_toggle_btn);
         header_bar.pack_end(&grid_toggle_btn);
+        header_bar.pack_end(&sidebar_btn);
+        header_bar.pack_end(&undo_header_btn);
         header_bar.pack_end(&thumb_scale);
-        header_bar.pack_end(&quick_exit_btn);
-        header_bar.pack_end(&auto_advance_btn);
 
         let exif_panel = Rc::new(ExifPanel::new());
         let split_view = adw::OverlaySplitView::builder()
             .sidebar_position(gtk::PackType::End)
-            .show_sidebar(cfg.exif_panel_open && !cfg.quick_cull_mode)
-            .content(&stack)
+            .show_sidebar(cfg.exif_panel_open)
+            .content(&workspace_overlay)
             .sidebar(exif_panel.widget())
             .build();
         split_view
@@ -1040,6 +1238,7 @@ impl IrisWindow {
             st.toast_overlay = Some(toast_overlay);
             st.split_view = Some(split_view);
             st.stack = Some(stack);
+            st.reopen_last_btn = Some(reopen_last_btn);
             st.canvas = Some(canvas);
             st.grid_view = Some(grid_view);
             st.filmstrip = Some(filmstrip);
@@ -1048,14 +1247,12 @@ impl IrisWindow {
             st.title_label = Some(title_label);
             st.counter_label = Some(counter_label);
             st.kind_badge = Some(kind_badge);
+            st.zoom_pill_btn = Some(zoom_pill_btn);
             st.zoom_pill = Some(zoom_pill);
-            st.quick_target_btn = Some(quick_target_btn);
-            st.quick_target_label = Some(quick_target_label);
             st.queue_pill = Some(queue_pill);
             st.queue_spinner = Some(queue_spinner);
             st.queue_label = Some(queue_label);
-            st.auto_advance_btn = Some(auto_advance_btn);
-            st.quick_exit_btn = Some(quick_exit_btn);
+            st.undo_header_btn = Some(undo_header_btn);
             st.sidebar_btn = Some(sidebar_btn);
             st.app_menu_btn = Some(app_menu_btn);
             st.filter_menu_btn = Some(filter_menu_btn);
@@ -1068,15 +1265,21 @@ impl IrisWindow {
             st.batch_auto_advance_btn = Some(batch_auto_advance_btn);
             st.batch_remove_target_btn = Some(batch_remove_target_btn);
             st.batch_retry_btn = Some(batch_retry_btn);
+            st.batch_stars3_btn = Some(batch_stars3_btn);
             st.thumb_scale = Some(thumb_scale);
             st.zoom_bar = Some(zoom_bar);
+            st.culling_dock = Some(culling_dock);
             st.grid_toggle_btn = Some(grid_toggle_btn);
-            st.filmstrip_toggle_btn = Some(filmstrip_toggle_btn);
-            st.pill_box = Some(pill_box);
-            st.pill_pick_btn = Some(pill_pick_btn);
-            st.pill_pick_badge = Some(pill_pick_badge);
-            st.pill_star_btns = pill_star_btns;
-            st.exif_pill = Some(exif_pill);
+            st.exif_micro_pill_btn = Some(exif_micro_pill_btn);
+            st.exif_micro_pill_lbl = Some(exif_micro_pill_lbl);
+            st.top_backup_badge = Some(top_backup_badge);
+            st.top_backup_badge_icon = Some(top_backup_badge_icon);
+            st.top_backup_badge_spin = Some(top_backup_badge_spin);
+            st.top_backup_badge_lbl = Some(top_backup_badge_lbl);
+            st.feedback_badge = Some(feedback_badge);
+            st.feedback_badge_icon = Some(feedback_badge_icon);
+            st.feedback_badge_lbl = Some(feedback_badge_lbl);
+            st.grid_reveal_topbar_btn = Some(grid_reveal_topbar_btn);
             st.prev_btn = Some(prev_btn);
             st.next_btn = Some(next_btn);
             st.spinner_box = Some(spinner_box);
@@ -1093,7 +1296,7 @@ impl IrisWindow {
         });
 
         self.refresh_batch_dest_ui();
-        self.apply_quick_cull_and_auto_ui();
+        self.update_single_overlay_offsets();
         self.setup_shortcuts();
         self.setup_drop_target();
         self.setup_fullscreen_motion();
@@ -1164,18 +1367,84 @@ impl IrisWindow {
         });
         self.add_action(&auto_hide_action);
 
-        let quick_cull_action = gio::SimpleAction::new_stateful(
-            "quick-cull-mode",
+        let eval_mode_action = gio::SimpleAction::new_stateful(
+            "evaluation-mode",
             None,
-            &cfg.quick_cull_mode.to_variant(),
+            &cfg.evaluation_mode.to_variant(),
         );
         let win_weak = self.downgrade();
-        quick_cull_action.connect_activate(move |_, _| {
+        eval_mode_action.connect_activate(move |action, _| {
+            let current = action
+                .state()
+                .and_then(|v| v.get::<bool>())
+                .unwrap_or(false);
             if let Some(win) = win_weak.upgrade() {
-                win.toggle_quick_cull_mode();
+                win.set_evaluation_mode(!current);
             }
         });
-        self.add_action(&quick_cull_action);
+        self.add_action(&eval_mode_action);
+
+        let filmstrip_open_action = gio::SimpleAction::new_stateful(
+            "filmstrip-open",
+            None,
+            &cfg.filmstrip_open.to_variant(),
+        );
+        let win_weak = self.downgrade();
+        filmstrip_open_action.connect_activate(move |action, _| {
+            let current = action.state().and_then(|v| v.get::<bool>()).unwrap_or(true);
+            if let Some(win) = win_weak.upgrade() {
+                win.set_filmstrip_open(!current);
+            }
+        });
+        self.add_action(&filmstrip_open_action);
+
+        let toggle_fullscreen_action = gio::SimpleAction::new("toggle-fullscreen", None);
+        let win_weak = self.downgrade();
+        toggle_fullscreen_action.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                win.toggle_fullscreen();
+            }
+        });
+        self.add_action(&toggle_fullscreen_action);
+
+        let sort_order_action = gio::SimpleAction::new_stateful(
+            "sort-order",
+            Some(glib::VariantTy::STRING),
+            &"natural".to_variant(),
+        );
+        let win_weak = self.downgrade();
+        sort_order_action.connect_activate(move |_, param| {
+            let Some(val) = param.and_then(|v| v.str()) else {
+                return;
+            };
+            if let Some(win) = win_weak.upgrade() {
+                let order = if val == "mtime" {
+                    SortOrder::ModifiedTime
+                } else {
+                    SortOrder::NaturalName
+                };
+                win.set_sort_order(order);
+            }
+        });
+        self.add_action(&sort_order_action);
+
+        let toggle_sort_dir_action = gio::SimpleAction::new("toggle-sort-direction", None);
+        let win_weak = self.downgrade();
+        toggle_sort_dir_action.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                win.toggle_sort_direction();
+            }
+        });
+        self.add_action(&toggle_sort_dir_action);
+
+        let settings_action = gio::SimpleAction::new("show-settings", None);
+        let win_weak = self.downgrade();
+        settings_action.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                win.open_settings_dialog();
+            }
+        });
+        self.add_action(&settings_action);
 
         let guide_action = gio::SimpleAction::new("show-guide", None);
         let win_weak = self.downgrade();
@@ -1253,20 +1522,33 @@ impl IrisWindow {
         menu.append_section(None, &files_section);
 
         let view_section = gio::Menu::new();
-        view_section.append(Some("Modalità Quick Cull (Q)"), Some("win.quick-cull-mode"));
-        view_section.append(
-            Some("Nascondi automaticamente barra dei menù se a schermo intero"),
-            Some("win.auto-hide-headerbar-fullscreen"),
-        );
+        view_section.append(Some("Modalità valutativa"), Some("win.evaluation-mode"));
+        view_section.append(Some("Mostra Filmstrip (B)"), Some("win.filmstrip-open"));
+        view_section.append(Some("Schermo intero (F11)"), Some("win.toggle-fullscreen"));
         menu.append_section(None, &view_section);
 
-        let maintenance_section = gio::Menu::new();
-        maintenance_section.append(Some("Pulisci cache"), Some("win.clear-cache"));
-        menu.append_section(None, &maintenance_section);
+        let sort_section = gio::Menu::new();
+        sort_section.append(
+            Some("Ordina per nome naturale"),
+            Some("win.sort-order::natural"),
+        );
+        sort_section.append(
+            Some("Ordina per data modifica"),
+            Some("win.sort-order::mtime"),
+        );
+        sort_section.append(
+            Some("Inverti ordine A–Z / Z–A (S)"),
+            Some("win.toggle-sort-direction"),
+        );
+        menu.append_section(None, &sort_section);
 
         let help_section = gio::Menu::new();
-        help_section.append(Some("Guida"), Some("win.show-guide"));
-        help_section.append(Some("Scorciatoie da tastiera"), Some("win.show-shortcuts"));
+        help_section.append(
+            Some("Impostazioni & Manutenzione…"),
+            Some("win.show-settings"),
+        );
+        help_section.append(Some("Guida (F1)"), Some("win.show-guide"));
+        help_section.append(Some("Scorciatoie & Gesti (?)"), Some("win.show-shortcuts"));
         help_section.append(Some("Controlla aggiornamenti"), Some("win.check-updates"));
         menu.append_section(None, &help_section);
 
@@ -1316,16 +1598,7 @@ impl IrisWindow {
                 .as_ref()
                 .map(|s| s.shows_sidebar())
                 .unwrap_or(false);
-            cfg.filmstrip_open = st
-                .filmstrip_toggle_btn
-                .as_ref()
-                .map(|b| b.is_active())
-                .unwrap_or_else(|| {
-                    st.filmstrip
-                        .as_ref()
-                        .map(|f| f.is_revealed())
-                        .unwrap_or(true)
-                });
+            cfg.filmstrip_open = st.filmstrip_open;
             cfg.grid_thumb_size = st
                 .grid_view
                 .as_ref()
@@ -1335,7 +1608,6 @@ impl IrisWindow {
             cfg.auto_hide_headerbar_fullscreen = st.auto_hide_headerbar_fullscreen;
             cfg.copy_include_jpg = st.copy_include_jpg;
             cfg.auto_advance_on_pick = st.auto_advance_on_pick;
-            cfg.quick_cull_mode = st.quick_cull_mode;
             let _ = cfg.save();
             glib::Propagation::Proceed
         });
@@ -1357,8 +1629,6 @@ impl IrisWindow {
 
         let modes = [
             FilterMode::All,
-            FilterMode::PickedOnly,
-            FilterMode::HideRejected,
             FilterMode::MinRating(1),
             FilterMode::MinRating(3),
             FilterMode::MinRating(5),
@@ -1435,6 +1705,7 @@ impl IrisWindow {
     ) -> (
         gtk::MenuButton,
         gtk::Label,
+        gtk::Button,
         gtk::Button,
         gtk::Button,
         gtk::Button,
@@ -1531,24 +1802,13 @@ impl IrisWindow {
 
         vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
 
-        vbox.append(&self.make_popover_btn(
+        let batch_stars3_btn = self.make_popover_btn(
             &popover,
-            "Copia tutte le Picked in Selezionate/",
-            true,
-            |w| w.batch_selected(true, false),
-        ));
-        vbox.append(&self.make_popover_btn(
-            &popover,
-            "Sposta tutte le Picked in Selezionate/",
-            true,
-            |w| w.batch_selected(true, true),
-        ));
-        vbox.append(&self.make_popover_btn(
-            &popover,
-            "Copia foto con ≥ 3 stelle in Selezionate/",
+            "Copia foto con ★ ≥ 3 in Selezionate/",
             true,
             |w| w.batch_selected(false, false),
-        ));
+        );
+        vbox.append(&batch_stars3_btn);
 
         popover.set_child(Some(&vbox));
         let menu_btn = gtk::MenuButton::builder()
@@ -1564,6 +1824,7 @@ impl IrisWindow {
             auto_advance_btn,
             remove_target_btn,
             retry_btn,
+            batch_stars3_btn,
         )
     }
 
@@ -1631,17 +1892,6 @@ impl IrisWindow {
             btn.set_visible(failed_count > 0);
             btn.set_label(&format!("Riprova copie fallite ({failed_count})"));
         }
-        if let (Some(qbtn), Some(qlbl)) = (&st.quick_target_btn, &st.quick_target_label) {
-            qbtn.remove_css_class("iris-quick-target-ready");
-            qbtn.remove_css_class("iris-quick-target-prompt");
-            if has_target {
-                qbtn.add_css_class("iris-quick-target-ready");
-                qlbl.set_text(&format!("Target: {display}"));
-            } else {
-                qbtn.add_css_class("iris-quick-target-prompt");
-                qlbl.set_text("Target…");
-            }
-        }
     }
 
     fn set_filter_mode(&self, mode: FilterMode) {
@@ -1670,8 +1920,6 @@ impl IrisWindow {
             };
             match mode {
                 FilterMode::All => true,
-                FilterMode::PickedOnly => PickFlag::from_u8(po.pick_flag()) == PickFlag::Picked,
-                FilterMode::HideRejected => PickFlag::from_u8(po.pick_flag()) != PickFlag::Rejected,
                 FilterMode::MinRating(min_r) => po.rating() >= min_r,
             }
         });
@@ -1729,7 +1977,9 @@ impl IrisWindow {
                 zoom_pill,
                 canvas,
                 panel,
-                pill_box,
+                exif_micro_btn,
+                top_badge,
+                culling_dock,
             ) = {
                 let mut st = self.imp().state.borrow_mut();
                 st.active_decode_asset_id = None;
@@ -1742,7 +1992,9 @@ impl IrisWindow {
                     st.zoom_pill.clone(),
                     st.canvas.clone(),
                     st.exif_panel.clone(),
-                    st.pill_box.clone(),
+                    st.exif_micro_pill_btn.clone(),
+                    st.top_backup_badge.clone(),
+                    st.culling_dock.clone(),
                 )
             };
             if let Some(lbl) = title_lbl {
@@ -1773,8 +2025,14 @@ impl IrisWindow {
             if let Some(panel) = panel {
                 panel.clear();
             }
-            if let Some(pb) = pill_box {
-                pb.set_visible(false);
+            if let Some(btn) = exif_micro_btn {
+                btn.set_visible(false);
+            }
+            if let Some(tb) = top_badge {
+                tb.set_visible(false);
+            }
+            if let Some(dock) = culling_dock {
+                dock.set_visible(false);
             }
             return;
         }
@@ -1797,6 +2055,9 @@ impl IrisWindow {
             }
         }
 
+        if let Some(dock) = self.imp().state.borrow().culling_dock.clone() {
+            dock.collapse_immediately();
+        }
         self.update_header_meta(&asset, pos as usize, total as usize, total_all as usize);
         self.update_pill_culling(&photo_obj);
         self.refresh_batch_dest_ui();
@@ -1992,7 +2253,7 @@ impl IrisWindow {
 
         match msg.result {
             Ok(decoded) => {
-                self.apply_decoded(&asset, &decoded);
+                self.apply_decoded_inner(&asset, &decoded, true);
                 self.maybe_enrich_extended_metadata(&asset, &decoded);
                 self.prefetch_neighbors(pos, total);
             }
@@ -2068,20 +2329,45 @@ impl IrisWindow {
     }
 
     fn apply_decoded(&self, asset: &PhotoAsset, decoded: &DecodedImage) {
-        let st = self.imp().state.borrow();
-        if let Some(canvas) = &st.canvas {
-            canvas.set_image(decoded);
+        self.apply_decoded_inner(asset, decoded, false);
+    }
+
+    fn apply_decoded_inner(
+        &self,
+        asset: &PhotoAsset,
+        decoded: &DecodedImage,
+        from_background_swap: bool,
+    ) {
+        let (canvas, panel, exif_btn, exif_lbl, show_micro_pill) = {
+            let st = self.imp().state.borrow();
+            let exif_open = st.split_view.as_ref().is_some_and(|s| s.shows_sidebar());
+            let show_micro = st.pill_enabled && !exif_open && !self.is_grid_mode();
+            (
+                st.canvas.clone(),
+                st.exif_panel.clone(),
+                st.exif_micro_pill_btn.clone(),
+                st.exif_micro_pill_lbl.clone(),
+                show_micro,
+            )
+        };
+        if let Some(canvas) = canvas {
+            if from_background_swap && canvas.is_showing_placeholder() {
+                canvas.replace_placeholder_with_full(decoded);
+            } else {
+                canvas.set_image(decoded);
+            }
         }
-        if let Some(panel) = &st.exif_panel {
+        if let Some(panel) = panel {
             panel.update(asset, decoded);
         }
-        if let Some(pill) = &st.exif_pill {
+        if let Some(lbl) = exif_lbl {
             let text = format_exif_pill(&decoded.exif);
-            pill.set_text(&text);
+            lbl.set_text(&text);
         }
-        if let Some(pb) = &st.pill_box {
-            pb.set_visible(st.pill_enabled && !st.quick_cull_mode);
+        if let Some(btn) = exif_btn {
+            btn.set_visible(show_micro_pill);
         }
+        self.update_single_overlay_offsets();
     }
 
     fn maybe_enrich_extended_metadata(&self, asset: &PhotoAsset, decoded: &Arc<DecodedImage>) {
@@ -2092,7 +2378,7 @@ impl IrisWindow {
             let st = self.imp().state.borrow();
             let exif_open = st.split_view.as_ref().is_some_and(|s| s.shows_sidebar());
             (
-                exif_open && !st.quick_cull_mode,
+                exif_open,
                 Arc::clone(&st.cache),
                 st.extended_tx.clone(),
                 st.extended_meta_epoch.load(Ordering::Acquire),
@@ -2141,20 +2427,28 @@ impl IrisWindow {
         if let Some(panel) = &st.exif_panel {
             panel.update(&asset, &msg.enriched);
         }
-        if let Some(pill) = &st.exif_pill {
-            pill.set_text(&format_exif_pill(&msg.enriched.exif));
+        if let Some(lbl) = &st.exif_micro_pill_lbl {
+            lbl.set_text(&format_exif_pill(&msg.enriched.exif));
         }
     }
 
     fn on_exif_visibility_changed(&self) {
-        let (exif_open, quick_cull, cache) = {
+        let (exif_open, cache, exif_btn, pill_enabled, has_items) = {
             let st = self.imp().state.borrow();
             let exif_open = st.split_view.as_ref().is_some_and(|s| s.shows_sidebar());
-            (exif_open, st.quick_cull_mode, Arc::clone(&st.cache))
+            (
+                exif_open,
+                Arc::clone(&st.cache),
+                st.exif_micro_pill_btn.clone(),
+                st.pill_enabled,
+                st.filter_model.n_items() > 0,
+            )
         };
-        let enabled = exif_open && !quick_cull;
-        cache.set_extended_metadata_enabled(enabled);
-        if enabled {
+        if let Some(btn) = exif_btn {
+            btn.set_visible(pill_enabled && !exif_open && has_items && !self.is_grid_mode());
+        }
+        cache.set_extended_metadata_enabled(exif_open);
+        if exif_open {
             if let Some((_, po)) = self.current_photo_object() {
                 if let Some(asset) = po.asset() {
                     if let Some(decoded) = cache.peek_full(asset.id) {
@@ -2165,8 +2459,8 @@ impl IrisWindow {
                             if let Some(panel) = &st.exif_panel {
                                 panel.update(&asset, &decoded);
                             }
-                            if let Some(pill) = &st.exif_pill {
-                                pill.set_text(&format_exif_pill(&decoded.exif));
+                            if let Some(lbl) = &st.exif_micro_pill_lbl {
+                                lbl.set_text(&format_exif_pill(&decoded.exif));
                             }
                         }
                     }
@@ -2177,67 +2471,115 @@ impl IrisWindow {
 
     fn update_pill_culling(&self, po: &PhotoObject) {
         let status = po.target_status();
-        let pick = PickFlag::from_u8(po.pick_flag());
-        let st = self.imp().state.borrow();
-        if let (Some(btn), Some(badge)) = (&st.pill_pick_btn, &st.pill_pick_badge) {
-            btn.remove_css_class("iris-pick-dot-picked");
-            btn.remove_css_class("iris-pick-dot-rejected");
-            match pick {
-                PickFlag::Picked => {
-                    let label = if status.is_backed_up() {
-                        "PICK ✓"
-                    } else if status.is_pending() {
-                        "PICK ⋯"
-                    } else if status.state == TargetSyncState::Error {
-                        "PICK !"
-                    } else {
-                        "PICK"
-                    };
-                    btn.add_css_class("iris-pick-dot-picked");
-                    badge.set_text(label);
-                    btn.set_tooltip_text(Some("Rimuovi flag Pick (P)"));
-                    btn.set_visible(true);
-                }
-                PickFlag::Rejected => {
-                    btn.add_css_class("iris-pick-dot-rejected");
-                    badge.set_text("SCARTATA");
-                    btn.set_tooltip_text(Some("Rimuovi flag Scartata (X)"));
-                    btn.set_visible(true);
-                }
-                PickFlag::None => {
-                    if status.is_backed_up() {
-                        btn.add_css_class("iris-pick-dot-picked");
-                        badge.set_text("TARGET ✓");
-                        btn.set_tooltip_text(Some("Rimuovi copia da Target (Shift+Canc)"));
-                        btn.set_visible(true);
-                    } else {
-                        btn.set_visible(false);
-                    }
-                }
-            }
+        let (eval_mode, pill_enabled, dock_opt) = {
+            let st = self.imp().state.borrow();
+            (st.evaluation_mode, st.pill_enabled, st.culling_dock.clone())
+        };
+        if let Some(dock) = dock_opt {
+            dock.update_state(po.rating(), &status);
+            dock.set_visible(eval_mode && pill_enabled && !self.is_grid_mode());
         }
-        let r = po.rating();
-        for (i, btn) in st.pill_star_btns.iter().enumerate() {
-            if (i as u8) < r {
-                btn.add_css_class("iris-star-btn-active");
-            } else {
-                btn.remove_css_class("iris-star-btn-active");
+        self.update_top_backup_badge(po);
+    }
+
+    fn update_single_overlay_offsets(&self) {
+        let (filmstrip_opt, exif_btn, zoom_bar, dock_opt) = {
+            let st = self.imp().state.borrow();
+            (
+                st.filmstrip.clone(),
+                st.exif_micro_pill_btn.clone(),
+                st.zoom_bar.clone(),
+                st.culling_dock.clone(),
+            )
+        };
+        let bottom_offset = match filmstrip_opt {
+            Some(ref fs) if !fs.has_multiple_photos() => 18,
+            Some(ref fs) if fs.is_revealed() => 136,
+            _ => 36,
+        };
+        if let Some(btn) = exif_btn {
+            btn.set_margin_bottom(bottom_offset);
+        }
+        if let Some(zb) = zoom_bar {
+            zb.widget().set_margin_bottom(bottom_offset);
+        }
+        if let Some(dock) = dock_opt {
+            dock.set_bottom_margin(bottom_offset + 50);
+        }
+    }
+
+    fn set_filmstrip_open(&self, open: bool) {
+        let (changed, fs_opt) = {
+            let mut st = self.imp().state.borrow_mut();
+            let c = st.filmstrip_open != open;
+            st.filmstrip_open = open;
+            (c, st.filmstrip.clone())
+        };
+        if let Some(action) = self
+            .lookup_action("filmstrip-open")
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_state(&open.to_variant());
+        }
+        if let Some(fs) = fs_opt {
+            fs.set_revealed(open);
+        }
+        if changed {
+            let mut cfg = AppConfig::load_or_default();
+            cfg.filmstrip_open = open;
+            let _ = cfg.save();
+        }
+        self.update_single_overlay_offsets();
+        self.update_top_backup_badge_for_current();
+    }
+
+    fn update_top_backup_badge_for_current(&self) {
+        if let Some((_, po)) = self.current_photo_object() {
+            self.update_top_backup_badge(&po);
+        } else {
+            let tb = self.imp().state.borrow().top_backup_badge.clone();
+            if let Some(tb) = tb {
+                tb.set_visible(false);
             }
         }
     }
 
-    fn on_pill_badge_clicked(&self) {
-        let Some((_, po)) = self.current_photo_object() else {
-            return;
+    fn update_top_backup_badge(&self, po: &PhotoObject) {
+        let (tb_opt, icon_opt, spin_opt, lbl_opt, fs_open) = {
+            let st = self.imp().state.borrow();
+            let fs_open = st.filmstrip.as_ref().is_some_and(|fs| fs.is_revealed());
+            (
+                st.top_backup_badge.clone(),
+                st.top_backup_badge_icon.clone(),
+                st.top_backup_badge_spin.clone(),
+                st.top_backup_badge_lbl.clone(),
+                fs_open,
+            )
         };
-        match PickFlag::from_u8(po.pick_flag()) {
-            PickFlag::Picked => self.toggle_pick(PickFlag::Picked),
-            PickFlag::Rejected => self.toggle_pick(PickFlag::Rejected),
-            PickFlag::None => {
-                if po.target_status().is_backed_up() {
-                    self.request_remove_target_copy(po.asset_id() as usize);
-                }
+        let status = po.target_status();
+        let show =
+            !fs_open && !self.is_grid_mode() && (status.is_backed_up() || status.is_pending());
+        if let Some(spin) = spin_opt {
+            if status.is_pending() {
+                spin.set_visible(true);
+                spin.start();
+            } else {
+                spin.stop();
+                spin.set_visible(false);
             }
+        }
+        if let Some(icon) = icon_opt {
+            icon.set_visible(!status.is_pending());
+        }
+        if let Some(lbl) = lbl_opt {
+            lbl.set_text(if status.is_backed_up() {
+                "Backup"
+            } else {
+                "Backup…"
+            });
+        }
+        if let Some(tb) = tb_opt {
+            tb.set_visible(show);
         }
     }
 
@@ -2249,15 +2591,35 @@ impl IrisWindow {
         total_all: usize,
     ) {
         let st = self.imp().state.borrow();
-        let display_name = asset
+        let file_name = asset
             .primary_path()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .unwrap_or(&asset.stem);
+        let rel_prefix = st
+            .folder
+            .as_deref()
+            .map(|root| relative_parent_display(root, asset))
+            .filter(|s| !s.is_empty());
+        let display_name = if let Some(ref rel) = rel_prefix {
+            format!("{rel}/{file_name}")
+        } else {
+            file_name.to_string()
+        };
         self.set_title(Some(&format!("{display_name} — Iris")));
 
         if let Some(lbl) = &st.title_label {
-            lbl.set_text(display_name);
+            if self.is_grid_mode() {
+                let folder_name = st
+                    .folder
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Iris");
+                lbl.set_text(folder_name);
+            } else {
+                lbl.set_text(&display_name);
+            }
         }
         if let Some(cnt) = &st.counter_label {
             if total_filtered == total_all {
@@ -2275,8 +2637,13 @@ impl IrisWindow {
             apply_kind_badge(badge, asset.kind);
             badge.set_visible(true);
         }
-        if let Some(zp) = &st.zoom_pill {
-            zp.set_visible(!self.is_grid_mode() && !st.quick_cull_mode);
+        if let Some(btn) = &st.zoom_pill_btn {
+            let is_fit = st
+                .canvas
+                .as_ref()
+                .map(|c| c.zoom_state().is_fit)
+                .unwrap_or(true);
+            btn.set_visible(!self.is_grid_mode() && !is_fit);
         }
         if let Some(prev) = &st.prev_btn {
             prev.set_visible(total_filtered > 1);
@@ -2300,7 +2667,7 @@ impl IrisWindow {
     }
 
     fn set_grid_mode(&self, grid: bool) {
-        let (stack, thumb_scale, grid_btn, zoom_pill, grid_view, canvas, quick_cull) = {
+        let (stack, thumb_scale, grid_btn, zoom_pill_btn, grid_view, canvas) = {
             let mut st = self.imp().state.borrow_mut();
             if st.store.n_items() == 0 {
                 return;
@@ -2312,10 +2679,9 @@ impl IrisWindow {
                 st.stack.clone(),
                 st.thumb_scale.clone(),
                 st.grid_toggle_btn.clone(),
-                st.zoom_pill.clone(),
+                st.zoom_pill_btn.clone(),
                 st.grid_view.clone(),
                 st.canvas.clone(),
-                st.quick_cull_mode,
             )
         };
         if let Some(s) = stack {
@@ -2324,13 +2690,32 @@ impl IrisWindow {
         if let Some(sc) = thumb_scale {
             sc.set_visible(grid);
         }
-        if let Some(zp) = zoom_pill {
-            zp.set_visible(!grid && !quick_cull);
+        if let Some(btn) = zoom_pill_btn {
+            let is_fit = canvas
+                .as_ref()
+                .map(|c| c.zoom_state().is_fit)
+                .unwrap_or(true);
+            btn.set_visible(!grid && !is_fit);
         }
         if let Some(btn) = grid_btn {
             if btn.is_active() != grid {
                 btn.set_active(grid);
             }
+        }
+        self.on_exif_visibility_changed();
+        if let Some((_, po)) = self.current_photo_object() {
+            if let Some(asset) = po.asset() {
+                let (pos, total, total_all) = {
+                    let st = self.imp().state.borrow();
+                    (
+                        st.selection.selected() as usize,
+                        st.filter_model.n_items() as usize,
+                        st.store.n_items() as usize,
+                    )
+                };
+                self.update_header_meta(&asset, pos, total, total_all);
+            }
+            self.update_pill_culling(&po);
         }
         if grid {
             if let Some(gv) = grid_view {
@@ -2420,137 +2805,473 @@ impl IrisWindow {
         Some((updated_asset, previous, next))
     }
 
-    fn set_rating_toggle(&self, star: u8) {
-        self.apply_culling_change(
-            |mut m| {
-                m.rating = if m.rating == star { 0 } else { star.min(5) };
-                m
-            },
-            true,
-        );
+    fn update_undo_header_btn(&self) {
+        let (btn_opt, can_undo) = {
+            let st = self.imp().state.borrow();
+            (st.undo_header_btn.clone(), !st.undo.is_empty())
+        };
+        if let Some(btn) = btn_opt {
+            btn.set_visible(can_undo);
+        }
     }
 
-    fn toggle_pick(&self, target: PickFlag) {
+    fn show_feedback_badge(&self, message: &str, positive: bool) {
+        let (old_timer, badge_opt, icon_opt, lbl_opt) = {
+            let mut st = self.imp().state.borrow_mut();
+            (
+                st.feedback_timer.take(),
+                st.feedback_badge.clone(),
+                st.feedback_badge_icon.clone(),
+                st.feedback_badge_lbl.clone(),
+            )
+        };
+        if let Some(id) = old_timer {
+            id.remove();
+        }
+        if let Some(icon) = icon_opt {
+            icon.set_icon_name(Some(if positive {
+                "object-select-symbolic"
+            } else {
+                "list-remove-symbolic"
+            }));
+        }
+        if let Some(lbl) = lbl_opt {
+            lbl.set_text(message);
+        }
+        if let Some(badge) = badge_opt.as_ref() {
+            badge.remove_css_class("iris-feedback-picked");
+            badge.remove_css_class("iris-feedback-neutral");
+            badge.add_css_class(if positive {
+                "iris-feedback-picked"
+            } else {
+                "iris-feedback-neutral"
+            });
+            badge.set_visible(true);
+        }
+        let win_weak = self.downgrade();
+        let timer_id =
+            glib::timeout_add_local_once(Duration::from_millis(GESTURE_FEEDBACK_MS), move || {
+                let Some(win) = win_weak.upgrade() else {
+                    return;
+                };
+                let badge = {
+                    let mut st = win.imp().state.borrow_mut();
+                    st.feedback_timer = None;
+                    st.feedback_badge.clone()
+                };
+                if let Some(b) = badge {
+                    b.set_visible(false);
+                }
+            });
+        self.imp().state.borrow_mut().feedback_timer = Some(timer_id);
+    }
+
+    fn backup_current_to_target(&self) {
         let Some((_, po)) = self.current_photo_object() else {
             return;
         };
         let Some(asset) = po.asset() else {
             return;
         };
+        self.backup_asset_to_target(&po, &asset);
+    }
 
-        let previous = po.culling();
-        let next_pick = if target == PickFlag::None || previous.pick == target {
-            PickFlag::None
-        } else {
-            target
+    fn backup_asset_to_target(&self, po: &PhotoObject, asset: &PhotoAsset) {
+        let (target_dir_opt, auto_advance, is_single) = {
+            let mut st = self.imp().state.borrow_mut();
+            st.cancelled_copy_asset_ids.remove(&asset.id);
+            (
+                resolve_configured_target_dir(
+                    st.folder.as_deref(),
+                    st.selected_target_dir.as_deref(),
+                ),
+                st.auto_advance_on_pick,
+                !self.is_grid_mode(),
+            )
         };
 
-        if target == PickFlag::Picked && next_pick == PickFlag::Picked {
-            let (target_dir_opt, auto_advance, is_single) = {
-                let st = self.imp().state.borrow();
-                (
-                    resolve_configured_target_dir(
-                        st.folder.as_deref(),
-                        st.selected_target_dir.as_deref(),
-                    ),
-                    st.auto_advance_on_pick,
-                    !self.is_grid_mode(),
-                )
-            };
-
-            let target_status = po.target_status();
-            let Some(dest_dir) = target_dir_opt else {
-                self.apply_culling_to_object(
-                    &po,
-                    &asset,
-                    |mut m| {
-                        m.pick = PickFlag::Picked;
-                        m
-                    },
-                    true,
-                );
-                {
-                    let mut st = self.imp().state.borrow_mut();
-                    st.pending_direct_copy_asset_id = Some(asset.id);
-                    st.pending_direct_copy_auto_advance = auto_advance;
-                }
-                self.show_select_selected_folder_dialog();
-                return;
-            };
-
-            if target_status.state != TargetSyncState::Copied && !target_status.is_pending() {
-                if let Some((updated_asset, prev_meta, new_meta)) = self.apply_culling_to_object(
-                    &po,
-                    &asset,
-                    |mut m| {
-                        m.pick = PickFlag::Picked;
-                        m
-                    },
-                    false,
-                ) {
-                    self.enqueue_direct_copy_to_target(
-                        &po,
-                        &updated_asset,
-                        dest_dir,
-                        prev_meta,
-                        new_meta,
-                        true,
-                    );
-                }
-            } else {
-                self.apply_culling_to_object(
-                    &po,
-                    &asset,
-                    |mut m| {
-                        m.pick = PickFlag::Picked;
-                        m
-                    },
-                    true,
-                );
-            }
-
+        let status = po.target_status();
+        if status.is_backed_up() {
+            self.show_feedback_badge("Già presente nella destinazione target", true);
             if auto_advance && is_single {
                 self.step_asset(1);
             }
             return;
         }
-
-        if target == PickFlag::Picked
-            && next_pick == PickFlag::None
-            && po.target_status().is_pending()
-        {
-            self.cancel_pending_copy_for(&po, asset.id);
+        if status.is_pending() {
+            self.show_feedback_badge("Backup già in corso…", true);
+            return;
         }
 
-        self.apply_culling_to_object(
-            &po,
-            &asset,
-            |mut m| {
-                m.pick = next_pick;
-                m
-            },
-            true,
-        );
+        let Some(dest_dir) = target_dir_opt else {
+            {
+                let mut st = self.imp().state.borrow_mut();
+                st.pending_direct_copy_asset_id = Some(asset.id);
+                st.pending_direct_copy_auto_advance = auto_advance;
+            }
+            self.show_select_selected_folder_dialog();
+            return;
+        };
+
+        let meta = po.culling();
+        self.enqueue_direct_copy_to_target(po, asset, dest_dir, meta, meta, false);
+        self.show_feedback_badge("Copiato nella destinazione target", true);
+        if auto_advance && is_single {
+            self.step_asset(1);
+        }
     }
 
-    fn clear_pick_flag(&self) {
+    fn remove_current_backup_from_target(&self) {
         let Some((_, po)) = self.current_photo_object() else {
             return;
         };
         let Some(asset) = po.asset() else {
             return;
         };
-        if po.culling().pick == PickFlag::None {
+        self.remove_asset_backup_from_target(&po, &asset);
+    }
+
+    fn remove_asset_backup_from_target(&self, po: &PhotoObject, asset: &PhotoAsset) {
+        let status = po.target_status();
+        if status.is_pending() {
+            self.imp()
+                .state
+                .borrow_mut()
+                .cancelled_copy_asset_ids
+                .insert(asset.id);
+            self.cancel_pending_copy_for(po, asset.id);
+            self.show_feedback_badge("Backup annullato", false);
             return;
         }
-        if po.target_status().is_pending() {
-            self.cancel_pending_copy_for(&po, asset.id);
+        if status.is_backed_up() && !status.target_refs.is_empty() {
+            self.confirm_remove_target_copy(asset.id, &asset.stem, status.target_refs);
+            self.show_feedback_badge("Backup rimosso dalla destinazione target", false);
+        } else {
+            self.show_feedback_badge("Nessun backup presente", false);
         }
-        self.apply_culling_to_object(
-            &po,
-            &asset,
+    }
+
+    fn toggle_grid_backup_for_asset(&self, asset_id: usize) {
+        let (selection, filter_model, store) = {
+            let st = self.imp().state.borrow();
+            (
+                st.selection.clone(),
+                st.filter_model.clone(),
+                st.store.clone(),
+            )
+        };
+        for i in 0..filter_model.n_items() {
+            if let Some(po) = filter_model
+                .item(i)
+                .and_then(|o| o.downcast::<PhotoObject>().ok())
+            {
+                if po.asset_id() as usize == asset_id {
+                    selection.set_selected(i);
+                    break;
+                }
+            }
+        }
+        let Some(idx) = self.find_store_index_in_store(&store, asset_id) else {
+            return;
+        };
+        let Some(po) = store
+            .item(idx)
+            .and_then(|o| o.downcast::<PhotoObject>().ok())
+        else {
+            return;
+        };
+        let Some(asset) = po.asset() else {
+            return;
+        };
+        let status = po.target_status();
+        if status.is_backed_up() || status.is_pending() {
+            self.remove_asset_backup_from_target(&po, &asset);
+        } else {
+            self.backup_asset_to_target(&po, &asset);
+        }
+    }
+
+    fn set_evaluation_mode(&self, enabled: bool) {
+        let (
+            changed,
+            grid_view,
+            filmstrip,
+            filter_btn,
+            batch_stars3_btn,
+            needs_hydration,
+            store,
+            hydration_epoch,
+        ) = {
+            let mut st = self.imp().state.borrow_mut();
+            let changed = st.evaluation_mode != enabled;
+            st.evaluation_mode = enabled;
+            let needs_hydration = enabled && st.pending_xmp_hydration;
+            if needs_hydration {
+                st.pending_xmp_hydration = false;
+                st.xmp_hydration_epoch = st.xmp_hydration_epoch.wrapping_add(1);
+            }
+            (
+                changed,
+                st.grid_view.clone(),
+                st.filmstrip.clone(),
+                st.filter_menu_btn.clone(),
+                st.batch_stars3_btn.clone(),
+                needs_hydration,
+                st.store.clone(),
+                st.xmp_hydration_epoch,
+            )
+        };
+
+        if let Some(action) = self
+            .lookup_action("evaluation-mode")
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_state(&enabled.to_variant());
+        }
+
+        if changed {
+            let mut cfg = AppConfig::load_or_default();
+            cfg.evaluation_mode = enabled;
+            let _ = cfg.save();
+        }
+
+        if let Some(gv) = grid_view {
+            gv.set_evaluation_mode(enabled);
+        }
+        if let Some(fs) = filmstrip {
+            fs.set_evaluation_mode(enabled);
+        }
+        if let Some(btn) = filter_btn {
+            btn.set_visible(enabled);
+        }
+        if let Some(btn) = batch_stars3_btn {
+            btn.set_visible(enabled);
+        }
+
+        if !enabled {
+            self.set_filter_mode(FilterMode::All);
+        } else if needs_hydration {
+            let mut assets = Vec::with_capacity(store.n_items() as usize);
+            for i in 0..store.n_items() {
+                if let Some(po) = store.item(i).and_then(|o| o.downcast::<PhotoObject>().ok()) {
+                    if let Some(asset) = po.asset() {
+                        assets.push(asset);
+                    }
+                }
+            }
+            if !assets.is_empty() {
+                self.hydrate_xmp_in_background(assets, hydration_epoch);
+            }
+        }
+
+        if let Some((_, po)) = self.current_photo_object() {
+            self.update_pill_culling(&po);
+        } else if let Some(dock) = self.imp().state.borrow().culling_dock.clone() {
+            dock.set_visible(false);
+        }
+    }
+
+    fn toggle_sort_direction(&self) {
+        let (order, next_desc, filmstrip_opt) = {
+            let mut st = self.imp().state.borrow_mut();
+            st.sort_descending = !st.sort_descending;
+            (st.sort_order, st.sort_descending, st.filmstrip.clone())
+        };
+        if let Some(fs) = filmstrip_opt {
+            fs.set_sort_descending(next_desc);
+        }
+        self.apply_sort_to_store(order, next_desc);
+        let msg = match order {
+            SortOrder::NaturalName => {
+                if next_desc {
+                    "Ordine: Z → A"
+                } else {
+                    "Ordine: A → Z"
+                }
+            }
+            SortOrder::ModifiedTime => {
+                if next_desc {
+                    "Ordine: più recenti prima"
+                } else {
+                    "Ordine: più vecchi prima"
+                }
+            }
+        };
+        self.show_toast(msg);
+    }
+
+    fn set_sort_order(&self, order: SortOrder) {
+        let state_str = match order {
+            SortOrder::NaturalName => "natural",
+            SortOrder::ModifiedTime => "mtime",
+        };
+        if let Some(action) = self
+            .lookup_action("sort-order")
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_state(&state_str.to_variant());
+        }
+
+        let desc = {
+            let mut st = self.imp().state.borrow_mut();
+            if st.sort_order == order {
+                return;
+            }
+            st.sort_order = order;
+            st.sort_descending
+        };
+        self.apply_sort_to_store(order, desc);
+    }
+
+    fn apply_sort_to_store(&self, order: SortOrder, descending: bool) {
+        let (folder_opt, store, selection) = {
+            let st = self.imp().state.borrow();
+            (st.folder.clone(), st.store.clone(), st.selection.clone())
+        };
+        let Some(root_dir) = folder_opt else {
+            return;
+        };
+        let selected_asset_id = self
+            .current_photo_object()
+            .map(|(_, po)| po.asset_id() as usize);
+
+        let mut items: Vec<(PhotoAsset, TargetAssetStatus)> =
+            Vec::with_capacity(store.n_items() as usize);
+        for i in 0..store.n_items() {
+            if let Some(po) = store.item(i).and_then(|o| o.downcast::<PhotoObject>().ok()) {
+                if let Some(asset) = po.asset() {
+                    items.push((asset, po.target_status()));
+                }
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+
+        let mut assets: Vec<PhotoAsset> = items.iter().map(|(a, _)| a.clone()).collect();
+        sort_assets_with_direction(&root_dir, &mut assets, order, descending);
+        let status_map: std::collections::HashMap<usize, TargetAssetStatus> =
+            items.into_iter().map(|(a, s)| (a.id, s)).collect();
+
+        let new_objects: Vec<PhotoObject> = assets
+            .iter()
+            .map(|a| {
+                let po = PhotoObject::from_asset(a);
+                if let Some(st_val) = status_map.get(&a.id) {
+                    po.set_target_status(st_val.clone());
+                }
+                po
+            })
+            .collect();
+
+        store.splice(0, store.n_items(), &new_objects);
+        if let Some(sel_id) = selected_asset_id {
+            let filter_model = self.imp().state.borrow().filter_model.clone();
+            for i in 0..filter_model.n_items() {
+                if let Some(po) = filter_model
+                    .item(i)
+                    .and_then(|o| o.downcast::<PhotoObject>().ok())
+                {
+                    if po.asset_id() as usize == sel_id {
+                        selection.set_selected(i);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_settings_dialog(&self) {
+        let cfg = AppConfig::load_or_default();
+        let disk_cache = Arc::clone(self.imp().state.borrow().cache.disk_cache());
+        let win_eval = self.downgrade();
+        let win_adv = self.downgrade();
+        let win_jpg = self.downgrade();
+        let win_hide = self.downgrade();
+        let win_clear = self.downgrade();
+
+        show_settings_dialog(
+            self.upcast_ref::<adw::ApplicationWindow>(),
+            &cfg,
+            disk_cache,
+            SettingsDialogCallbacks {
+                on_evaluation_mode_changed: Box::new(move |enabled| {
+                    if let Some(win) = win_eval.upgrade() {
+                        win.set_evaluation_mode(enabled);
+                    }
+                }),
+                on_auto_advance_changed: Box::new(move |enabled| {
+                    if let Some(win) = win_adv.upgrade() {
+                        let changed = {
+                            let mut st = win.imp().state.borrow_mut();
+                            let c = st.auto_advance_on_pick != enabled;
+                            st.auto_advance_on_pick = enabled;
+                            c
+                        };
+                        if changed {
+                            let mut c = AppConfig::load_or_default();
+                            c.auto_advance_on_pick = enabled;
+                            let _ = c.save();
+                            win.refresh_batch_dest_ui();
+                        }
+                    }
+                }),
+                on_copy_include_jpg_changed: Box::new(move |enabled| {
+                    if let Some(win) = win_jpg.upgrade() {
+                        let changed = {
+                            let mut st = win.imp().state.borrow_mut();
+                            let c = st.copy_include_jpg != enabled;
+                            st.copy_include_jpg = enabled;
+                            c
+                        };
+                        if changed {
+                            let mut c = AppConfig::load_or_default();
+                            c.copy_include_jpg = enabled;
+                            let _ = c.save();
+                            win.refresh_batch_dest_ui();
+                        }
+                    }
+                }),
+                on_auto_hide_topbar_changed: Box::new(move |enabled| {
+                    if let Some(win) = win_hide.upgrade() {
+                        win.imp().state.borrow_mut().auto_hide_headerbar_fullscreen = enabled;
+                        let mut c = AppConfig::load_or_default();
+                        c.auto_hide_headerbar_fullscreen = enabled;
+                        let _ = c.save();
+                        if let Some(action) = win
+                            .lookup_action("auto-hide-headerbar-fullscreen")
+                            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+                        {
+                            action.set_state(&enabled.to_variant());
+                        }
+                        if win.is_fullscreen() {
+                            if enabled {
+                                win.schedule_headerbar_hide_timer();
+                            } else {
+                                win.cancel_headerbar_hide_timer();
+                                win.set_headerbar_revealed(true);
+                            }
+                        }
+                    }
+                }),
+                on_check_updates_changed: Box::new(move |enabled| {
+                    let mut c = AppConfig::load_or_default();
+                    c.check_updates_on_startup = enabled;
+                    let _ = c.save();
+                }),
+                on_clear_cache: Box::new(move || {
+                    if let Some(win) = win_clear.upgrade() {
+                        win.clear_all_caches_in_background();
+                    }
+                }),
+            },
+        );
+    }
+
+    fn set_rating_toggle(&self, star: u8) {
+        self.apply_culling_change(
             |mut m| {
-                m.pick = PickFlag::None;
+                m.rating = if m.rating == star { 0 } else { star.min(5) };
                 m
             },
             true,
@@ -2585,12 +3306,16 @@ impl IrisWindow {
         });
         self.update_pill_culling(po);
 
-        let include_jpg = self.imp().state.borrow().copy_include_jpg;
+        let (include_jpg, write_xmp) = {
+            let st = self.imp().state.borrow();
+            (st.copy_include_jpg, st.evaluation_mode)
+        };
         let st = self.imp().state.borrow();
         if let Some(ref q) = st.io_queue {
             q.enqueue_copy(
                 asset.clone(),
                 include_jpg,
+                write_xmp,
                 previous_meta,
                 updated_meta,
                 record_combined_undo,
@@ -2690,6 +3415,7 @@ impl IrisWindow {
         }
 
         self.refresh_batch_dest_ui();
+        self.update_undo_header_btn();
         self.show_undo_toast(&format!("Rimossa copia da Target ({stem})"));
     }
 
@@ -2911,6 +3637,19 @@ impl IrisWindow {
                 record_combined_undo,
                 target_refs,
             } => {
+                let was_cancelled = self
+                    .imp()
+                    .state
+                    .borrow_mut()
+                    .cancelled_copy_asset_ids
+                    .remove(&asset_id);
+                if was_cancelled {
+                    let st = self.imp().state.borrow();
+                    if let Some(ref q) = st.io_queue {
+                        q.enqueue_remove_from_target(target_refs);
+                    }
+                    return;
+                }
                 if let Some(idx) = self.find_store_index(asset_id) {
                     let po = self
                         .imp()
@@ -2953,6 +3692,7 @@ impl IrisWindow {
                     }
                 }
                 self.refresh_batch_dest_ui();
+                self.update_undo_header_btn();
             }
             SyncQueueEvent::CopyFailed {
                 asset_id,
@@ -3307,6 +4047,7 @@ impl IrisWindow {
 
     fn perform_undo(&self) {
         let action = self.imp().state.borrow_mut().undo.pop();
+        self.update_undo_header_btn();
         let Some(action) = action else {
             self.show_toast("Nulla da annullare.");
             return;
@@ -3490,14 +4231,23 @@ impl IrisWindow {
     }
 
     fn set_pill_enabled(&self, enabled: bool) {
-        let (pb, visible) = {
+        let (exif_btn, dock_opt, exif_open, eval_mode, has_items) = {
             let mut st = self.imp().state.borrow_mut();
             st.pill_enabled = enabled;
-            let visible = enabled && !st.quick_cull_mode && st.filter_model.n_items() > 0;
-            (st.pill_box.clone(), visible)
+            let exif_open = st.split_view.as_ref().is_some_and(|s| s.shows_sidebar());
+            (
+                st.exif_micro_pill_btn.clone(),
+                st.culling_dock.clone(),
+                exif_open,
+                st.evaluation_mode,
+                st.filter_model.n_items() > 0,
+            )
         };
-        if let Some(pb) = pb {
-            pb.set_visible(visible);
+        if let Some(btn) = exif_btn {
+            btn.set_visible(enabled && !exif_open && has_items && !self.is_grid_mode());
+        }
+        if let Some(dock) = dock_opt {
+            dock.set_visible(enabled && eval_mode && has_items && !self.is_grid_mode());
         }
     }
 
@@ -3529,9 +4279,24 @@ impl IrisWindow {
     }
 
     fn set_headerbar_revealed(&self, revealed: bool) {
-        let toolbar_opt = self.imp().state.borrow().root_toolbar_view.clone();
+        let (toolbar_opt, top_badge_opt, grid_reveal_opt, is_fs, auto_hide) = {
+            let st = self.imp().state.borrow();
+            (
+                st.root_toolbar_view.clone(),
+                st.top_backup_badge.clone(),
+                st.grid_reveal_topbar_btn.clone(),
+                self.is_fullscreen() || st.is_fullscreen,
+                st.auto_hide_headerbar_fullscreen,
+            )
+        };
         if let Some(toolbar) = toolbar_opt {
             toolbar.set_reveal_top_bars(revealed);
+        }
+        if let Some(tb) = top_badge_opt {
+            tb.set_margin_top(if revealed { 58 } else { 12 });
+        }
+        if let Some(btn) = grid_reveal_opt {
+            btn.set_visible(is_fs && auto_hide && !revealed && self.is_grid_mode());
         }
     }
 
@@ -3577,12 +4342,43 @@ impl IrisWindow {
         self.imp().state.borrow_mut().headerbar_hide_timer = Some(timer_id);
     }
 
+    fn toggle_fullscreen_overlays(&self) {
+        let currently_hidden = self
+            .imp()
+            .state
+            .borrow()
+            .zoom_bar
+            .as_ref()
+            .is_some_and(|z| z.widget().has_css_class("iris-hidden-chrome"));
+        if currently_hidden {
+            self.arm_fullscreen_hide_timer();
+            if self.imp().state.borrow().auto_hide_headerbar_fullscreen {
+                self.set_headerbar_revealed(true);
+                self.schedule_headerbar_hide_timer();
+            }
+        } else {
+            if let Some(id) = self.imp().state.borrow_mut().fullscreen_timer.take() {
+                id.remove();
+            }
+            self.set_chrome_visible(false);
+            if self.imp().state.borrow().auto_hide_headerbar_fullscreen {
+                self.cancel_headerbar_hide_timer();
+                self.set_headerbar_revealed(false);
+            }
+        }
+    }
+
     fn set_chrome_visible(&self, visible: bool) {
         let st = self.imp().state.borrow();
         for w in [
             st.prev_btn.as_ref().map(|w| w.upcast_ref::<gtk::Widget>()),
             st.next_btn.as_ref().map(|w| w.upcast_ref::<gtk::Widget>()),
-            st.pill_box.as_ref().map(|w| w.upcast_ref::<gtk::Widget>()),
+            st.exif_micro_pill_btn
+                .as_ref()
+                .map(|w| w.upcast_ref::<gtk::Widget>()),
+            st.culling_dock
+                .as_ref()
+                .map(|d| d.widget().upcast_ref::<gtk::Widget>()),
             st.zoom_bar
                 .as_ref()
                 .map(|z| z.widget().upcast_ref::<gtk::Widget>()),
@@ -3755,6 +4551,7 @@ impl IrisWindow {
 
     fn setup_shortcuts(&self) {
         let key_ctrl = gtk::EventControllerKey::new();
+        key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
         let win_weak = self.downgrade();
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             let Some(win) = win_weak.upgrade() else {
@@ -3762,6 +4559,11 @@ impl IrisWindow {
             };
             if win.visible_dialog().is_some() {
                 return glib::Propagation::Proceed;
+            }
+            if let Some(focus) = gtk::prelude::RootExt::focus(&win) {
+                if focus.is::<gtk::Editable>() {
+                    return glib::Propagation::Proceed;
+                }
             }
 
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
@@ -3772,7 +4574,7 @@ impl IrisWindow {
 
             if ctrl {
                 match key {
-                    gdk::Key::question => {
+                    gdk::Key::question | gdk::Key::slash => {
                         show_shortcuts_dialog(win.upcast_ref::<adw::ApplicationWindow>());
                         return glib::Propagation::Stop;
                     }
@@ -3831,12 +4633,27 @@ impl IrisWindow {
             }
 
             match key {
-                gdk::Key::Right | gdk::Key::Page_Down | gdk::Key::space => {
+                gdk::Key::Right | gdk::Key::Page_Down => {
                     win.step_asset(1);
                     glib::Propagation::Stop
                 }
                 gdk::Key::Left | gdk::Key::Page_Up => {
                     win.step_asset(-1);
+                    glib::Propagation::Stop
+                }
+                gdk::Key::space => {
+                    win.backup_current_to_target();
+                    glib::Propagation::Stop
+                }
+                gdk::Key::BackSpace => {
+                    win.remove_current_backup_from_target();
+                    glib::Propagation::Stop
+                }
+                gdk::Key::Return | gdk::Key::KP_Enter if win.is_grid_mode() => {
+                    let selected = win.imp().state.borrow().selection.selected();
+                    if selected != gtk::INVALID_LIST_POSITION {
+                        win.open_single_at(selected, true);
+                    }
                     glib::Propagation::Stop
                 }
                 gdk::Key::Home => {
@@ -3860,57 +4677,67 @@ impl IrisWindow {
                     glib::Propagation::Stop
                 }
                 gdk::Key::b | gdk::Key::B => {
-                    let btn_opt = win.imp().state.borrow().filmstrip_toggle_btn.clone();
-                    if let Some(btn) = btn_opt {
-                        btn.set_active(!btn.is_active());
-                    }
+                    let next = !win.imp().state.borrow().filmstrip_open;
+                    win.set_filmstrip_open(next);
                     glib::Propagation::Stop
                 }
-                gdk::Key::p | gdk::Key::P => {
-                    win.toggle_pick(PickFlag::Picked);
-                    glib::Propagation::Stop
-                }
-                gdk::Key::x | gdk::Key::X => {
-                    win.toggle_pick(PickFlag::Rejected);
-                    glib::Propagation::Stop
-                }
-                gdk::Key::u | gdk::Key::U => {
-                    win.clear_pick_flag();
-                    glib::Propagation::Stop
-                }
-                gdk::Key::q | gdk::Key::Q => {
-                    win.toggle_quick_cull_mode();
+                gdk::Key::s | gdk::Key::S => {
+                    win.toggle_sort_direction();
                     glib::Propagation::Stop
                 }
                 gdk::Key::_0 | gdk::Key::KP_0 => {
-                    win.apply_culling_change(
-                        |mut m| {
-                            m.rating = 0;
-                            m
-                        },
-                        true,
-                    );
-                    glib::Propagation::Stop
+                    if win.imp().state.borrow().evaluation_mode {
+                        win.apply_culling_change(
+                            |mut m| {
+                                m.rating = 0;
+                                m
+                            },
+                            true,
+                        );
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
                 }
                 gdk::Key::_1 | gdk::Key::KP_1 => {
-                    win.set_rating_toggle(1);
-                    glib::Propagation::Stop
+                    if win.imp().state.borrow().evaluation_mode {
+                        win.set_rating_toggle(1);
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
                 }
                 gdk::Key::_2 | gdk::Key::KP_2 => {
-                    win.set_rating_toggle(2);
-                    glib::Propagation::Stop
+                    if win.imp().state.borrow().evaluation_mode {
+                        win.set_rating_toggle(2);
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
                 }
                 gdk::Key::_3 | gdk::Key::KP_3 => {
-                    win.set_rating_toggle(3);
-                    glib::Propagation::Stop
+                    if win.imp().state.borrow().evaluation_mode {
+                        win.set_rating_toggle(3);
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
                 }
                 gdk::Key::_4 | gdk::Key::KP_4 => {
-                    win.set_rating_toggle(4);
-                    glib::Propagation::Stop
+                    if win.imp().state.borrow().evaluation_mode {
+                        win.set_rating_toggle(4);
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
                 }
                 gdk::Key::_5 | gdk::Key::KP_5 => {
-                    win.set_rating_toggle(5);
-                    glib::Propagation::Stop
+                    if win.imp().state.borrow().evaluation_mode {
+                        win.set_rating_toggle(5);
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
                 }
                 gdk::Key::Delete | gdk::Key::KP_Delete => {
                     win.trash_current_asset();
@@ -4092,16 +4919,8 @@ impl IrisWindow {
                     .and_then(|o| o.downcast::<PhotoObject>().ok())
                 {
                     if let Some(asset) = po.asset() {
-                        let mut prev = asset.culling;
-                        prev.pick = PickFlag::None;
-                        self.enqueue_direct_copy_to_target(
-                            &po,
-                            &asset,
-                            path,
-                            prev,
-                            asset.culling,
-                            true,
-                        );
+                        let meta = asset.culling;
+                        self.enqueue_direct_copy_to_target(&po, &asset, path, meta, meta, false);
                         if should_advance
                             && is_single
                             && self
@@ -4190,113 +5009,12 @@ impl IrisWindow {
         let mut cfg = AppConfig::load_or_default();
         cfg.auto_advance_on_pick = next;
         let _ = cfg.save();
-        self.apply_quick_cull_and_auto_ui();
         self.refresh_batch_dest_ui();
         self.show_toast(if next {
             "Auto-Advance attivo"
         } else {
             "Auto-Advance disattivato"
         });
-    }
-
-    fn toggle_quick_cull_mode(&self) {
-        let next = {
-            let mut st = self.imp().state.borrow_mut();
-            st.quick_cull_mode = !st.quick_cull_mode;
-            st.quick_cull_mode
-        };
-        if let Some(action) = self
-            .lookup_action("quick-cull-mode")
-            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
-        {
-            action.set_state(&next.to_variant());
-        }
-        let mut cfg = AppConfig::load_or_default();
-        cfg.quick_cull_mode = next;
-        let _ = cfg.save();
-        self.apply_quick_cull_and_auto_ui();
-        self.on_exif_visibility_changed();
-        self.show_toast(if next {
-            "Modalità Quick Cull attiva"
-        } else {
-            "Modalità Quick Cull disattivata"
-        });
-    }
-
-    fn apply_quick_cull_and_auto_ui(&self) {
-        let (
-            quick,
-            auto_adv,
-            is_grid,
-            has_items,
-            pill_enabled,
-            auto_btn,
-            quick_exit_btn,
-            quick_target_btn,
-            zoom_pill,
-            filmstrip_btn,
-            filmstrip,
-            sidebar_btn,
-            split_view,
-            pill_box,
-            zoom_bar,
-        ) = {
-            let st = self.imp().state.borrow();
-            (
-                st.quick_cull_mode,
-                st.auto_advance_on_pick,
-                self.is_grid_mode(),
-                st.filter_model.n_items() > 0,
-                st.pill_enabled,
-                st.auto_advance_btn.clone(),
-                st.quick_exit_btn.clone(),
-                st.quick_target_btn.clone(),
-                st.zoom_pill.clone(),
-                st.filmstrip_toggle_btn.clone(),
-                st.filmstrip.clone(),
-                st.sidebar_btn.clone(),
-                st.split_view.clone(),
-                st.pill_box.clone(),
-                st.zoom_bar.clone(),
-            )
-        };
-
-        if let Some(btn) = auto_btn {
-            btn.remove_css_class("iris-quick-pill");
-            btn.remove_css_class("iris-quick-pill-idle");
-            if auto_adv {
-                btn.add_css_class("iris-quick-pill");
-            } else {
-                btn.add_css_class("iris-quick-pill-idle");
-            }
-        }
-        if let Some(btn) = quick_exit_btn {
-            btn.set_visible(quick);
-        }
-        if let Some(btn) = quick_target_btn {
-            btn.set_visible(quick);
-        }
-        if let Some(zp) = zoom_pill {
-            zp.set_visible(!quick && !is_grid && has_items);
-        }
-        if let Some(btn) = filmstrip_btn {
-            btn.set_visible(!quick);
-            if let Some(fs) = filmstrip {
-                fs.set_revealed(!quick && btn.is_active());
-            }
-        }
-        if let Some(btn) = sidebar_btn {
-            btn.set_visible(!quick);
-            if let Some(sv) = split_view {
-                sv.set_show_sidebar(!quick && btn.is_active());
-            }
-        }
-        if let Some(pb) = pill_box {
-            pb.set_visible(!quick && pill_enabled && has_items);
-        }
-        if let Some(zb) = zoom_bar {
-            zb.widget().set_visible(!quick);
-        }
     }
 
     fn show_toast(&self, message: &str) {

@@ -104,8 +104,26 @@ fn ensure_dev_icon_theme() {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("iris-dev-icons");
+        .or_else(|| {
+            std::env::var_os("XDG_CACHE_HOME")
+                .filter(|v| !v.is_empty())
+                .map(|p| PathBuf::from(p).join("iris"))
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache").join("iris"))
+        })
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(|p| PathBuf::from(p).join("iris"))
+        })
+        .map(|d| d.join("iris-dev-icons"));
+
+    let Some(base) = base else {
+        return;
+    };
 
     let scalable_dir = base.join("hicolor/scalable/apps");
     let symbolic_dir = base.join("hicolor/symbolic/apps");

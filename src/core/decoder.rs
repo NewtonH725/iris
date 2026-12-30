@@ -420,7 +420,17 @@ fn decode_standard_file(
         let (w, h, rgba) = decode_jpeg_to_rgba(&bytes)?;
         Ok((w, h, rgba, exif, "JPG".to_string()))
     } else {
-        let dyn_img = image::load_from_memory(&bytes)
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_DECODED_EDGE);
+        limits.max_image_height = Some(MAX_DECODED_EDGE);
+        limits.max_alloc = Some(MAX_DECODED_RGBA_BYTES as u64);
+
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .map_err(|e| IrisError::Decode(format!("{}: {e}", path.display())))?;
+        reader.limits(limits);
+        let dyn_img = reader
+            .decode()
             .map_err(|e| IrisError::Decode(format!("{}: {e}", path.display())))?;
         let rgba_img = dyn_img.to_rgba8();
         let (w, h) = rgba_img.dimensions();

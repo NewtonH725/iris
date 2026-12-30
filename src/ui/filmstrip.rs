@@ -22,10 +22,22 @@ type HandlerMap =
     Rc<RefCell<HashMap<usize, (PhotoObject, Vec<glib::SignalHandlerId>, Arc<AtomicBool>)>>>;
 type ActivePicturesMap = Rc<RefCell<HashMap<usize, (usize, gtk::Picture)>>>;
 
-/// Collapsible bottom filmstrip (`gtk::Revealer` + horizontal `gtk::ListView`).
+type ToggleCallback = Rc<RefCell<Option<Rc<dyn Fn(bool)>>>>;
+type ToggleSortCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
+/// Collapsible full-bleed Filmstrip overlay with A-Z / Z-A sort toggle and centered floating tab.
 pub struct IrisFilmstrip {
+    root_box: gtk::Box,
+    collapsed_tab: gtk::Box,
     revealer: gtk::Revealer,
     list_view: gtk::ListView,
+    sort_btn: gtk::Button,
+    sort_lbl: gtk::Label,
+    sort_descending: Rc<Cell<bool>>,
+    evaluation_mode: Rc<Cell<bool>>,
+    has_multiple_photos: Rc<Cell<bool>>,
+    on_toggle_requested: ToggleCallback,
+    on_toggle_sort_direction: ToggleSortCallback,
     thumb_pool: Arc<ThumbnailWorkerPool>,
     active_pictures: ActivePicturesMap,
     pending_ids: Rc<RefCell<HashSet<usize>>>,
@@ -40,6 +52,11 @@ impl IrisFilmstrip {
         let pending_ids: Rc<RefCell<HashSet<usize>>> = Rc::new(RefCell::new(HashSet::new()));
         let pending_epoch = Rc::new(Cell::new(thumb_pool.current_folder_epoch()));
         let handlers: HandlerMap = Rc::new(RefCell::new(HashMap::new()));
+        let sort_descending = Rc::new(Cell::new(false));
+        let evaluation_mode = Rc::new(Cell::new(false));
+        let has_multiple_photos = Rc::new(Cell::new(false));
+        let on_toggle_requested: ToggleCallback = Rc::new(RefCell::new(None));
+        let on_toggle_sort_direction: ToggleSortCallback = Rc::new(RefCell::new(None));
 
         let (tx, rx) = async_channel::bounded::<ThumbResult>(THUMB_CHANNEL_CAP);
         let pictures_rx = Rc::clone(&active_pictures);
@@ -156,6 +173,7 @@ impl IrisFilmstrip {
         let pending_bind = Rc::clone(&pending_ids);
         let pending_epoch_bind = Rc::clone(&pending_epoch);
         let handlers_bind = Rc::clone(&handlers);
+        let eval_mode_bind = Rc::clone(&evaluation_mode);
         let tx_bind = tx.clone();
 
         factory.connect_bind(move |_, item| {
@@ -217,6 +235,7 @@ impl IrisFilmstrip {
                     stars_lbl: &stars_lbl,
                 },
                 &po,
+                eval_mode_bind.get(),
             );
 
             let cancel = Arc::new(AtomicBool::new(false));
@@ -261,6 +280,7 @@ impl IrisFilmstrip {
                 let ts = target_sym.clone();
                 let tsp = target_spin.clone();
                 let sl = stars_lbl.clone();
+                let eval_mode = Rc::clone(&eval_mode_bind);
                 move |p: &PhotoObject, _: &glib::ParamSpec| {
                     apply_culling_visuals(
                         CardStatusWidgets {
@@ -273,6 +293,7 @@ impl IrisFilmstrip {
                             stars_lbl: &sl,
                         },
                         p,
+                        eval_mode.get(),
                     );
                 }
             };
@@ -314,20 +335,151 @@ impl IrisFilmstrip {
             .hscrollbar_policy(gtk::PolicyType::Automatic)
             .vscrollbar_policy(gtk::PolicyType::Never)
             .height_request(104)
+            .hexpand(true)
             .child(&list_view)
             .build();
-        scrolled.add_css_class("iris-filmstrip-bar");
+
+        // v1.6.1: A-Z / Z-A sort toggle button on the left side of the filmstrip carousel
+        let sort_icon_name = gdk::Display::default()
+            .map(|d| gtk::IconTheme::for_display(&d))
+            .filter(|t| t.has_icon("view-sort-descending-symbolic"))
+            .map(|_| "view-sort-descending-symbolic")
+            .unwrap_or("object-flip-vertical-symbolic");
+        let sort_icon = gtk::Image::from_icon_name(sort_icon_name);
+        sort_icon.set_pixel_size(18);
+        let sort_lbl = gtk::Label::new(Some("A-Z"));
+        sort_lbl.add_css_class("iris-filmstrip-sort-label");
+
+        let sort_inner = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        sort_inner.set_valign(gtk::Align::Center);
+        sort_inner.set_halign(gtk::Align::Center);
+        sort_inner.append(&sort_icon);
+        sort_inner.append(&sort_lbl);
+
+        let sort_btn = gtk::Button::new();
+        sort_btn.add_css_class("flat");
+        sort_btn.add_css_class("iris-filmstrip-sort-btn");
+        sort_btn.set_size_request(44, 104);
+        sort_btn.set_focusable(false);
+        sort_btn.set_child(Some(&sort_inner));
+        sort_btn.set_tooltip_text(Some("Inverti ordine A–Z / Z–A (S)"));
+        let sort_cb = Rc::clone(&on_toggle_sort_direction);
+        sort_btn.connect_clicked(move |_| {
+            if let Some(cb) = sort_cb.borrow().clone() {
+                cb();
+            }
+        });
+
+        let strip_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        strip_row.set_size_request(-1, 104);
+        strip_row.append(&sort_btn);
+        strip_row.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        strip_row.append(&scrolled);
+
+        let handle_grab = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        handle_grab.add_css_class("iris-filmstrip-grab");
+        handle_grab.set_size_request(36, 4);
+        handle_grab.set_halign(gtk::Align::Center);
+        handle_grab.set_valign(gtk::Align::Center);
+
+        let handle_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        handle_bar.add_css_class("iris-filmstrip-handle");
+        handle_bar.set_size_request(-1, 20);
+        handle_bar.set_halign(gtk::Align::Fill);
+        handle_bar.set_hexpand(true);
+        handle_bar.set_tooltip_text(Some("Nascondi Filmstrip (B)"));
+        handle_grab.set_hexpand(true);
+        handle_bar.append(&handle_grab);
+
+        let toggle_cb_handle = Rc::clone(&on_toggle_requested);
+        let handle_click = gtk::GestureClick::new();
+        handle_click.set_button(1);
+        handle_click.connect_released(move |_, _, _, _| {
+            if let Some(cb) = toggle_cb_handle.borrow().clone() {
+                cb(false);
+            }
+        });
+        handle_bar.add_controller(handle_click);
+
+        let toggle_cb_swipe_down = Rc::clone(&on_toggle_requested);
+        let handle_swipe = gtk::GestureDrag::new();
+        handle_swipe.set_touch_only(true);
+        handle_swipe.connect_drag_end(move |_, _, oy| {
+            if oy > 18.0 {
+                if let Some(cb) = toggle_cb_swipe_down.borrow().clone() {
+                    cb(false);
+                }
+            }
+        });
+        handle_bar.add_controller(handle_swipe);
+
+        let panel_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        panel_box.add_css_class("iris-filmstrip-panel");
+        panel_box.append(&handle_bar);
+        panel_box.append(&strip_row);
 
         let revealer = gtk::Revealer::builder()
             .transition_type(gtk::RevealerTransitionType::SlideUp)
             .transition_duration(180)
             .reveal_child(false)
-            .child(&scrolled)
+            .child(&panel_box)
             .build();
 
+        // Discrete centered floating tab when Filmstrip is collapsed
+        let tab_icon = gtk::Image::from_icon_name("go-up-symbolic");
+        tab_icon.set_pixel_size(16);
+        let collapsed_tab = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        collapsed_tab.add_css_class("iris-filmstrip-tab");
+        collapsed_tab.set_size_request(64, 22);
+        collapsed_tab.set_halign(gtk::Align::Center);
+        collapsed_tab.set_valign(gtk::Align::End);
+        collapsed_tab.set_visible(false);
+        collapsed_tab.set_tooltip_text(Some("Mostra Filmstrip (B)"));
+        tab_icon.set_hexpand(true);
+        collapsed_tab.append(&tab_icon);
+
+        let toggle_cb_tab = Rc::clone(&on_toggle_requested);
+        let tab_click = gtk::GestureClick::new();
+        tab_click.set_button(1);
+        tab_click.connect_released(move |_, _, _, _| {
+            if let Some(cb) = toggle_cb_tab.borrow().clone() {
+                cb(true);
+            }
+        });
+        collapsed_tab.add_controller(tab_click);
+
+        let toggle_cb_swipe_up = Rc::clone(&on_toggle_requested);
+        let tab_swipe = gtk::GestureDrag::new();
+        tab_swipe.set_touch_only(true);
+        tab_swipe.connect_drag_end(move |_, _, oy| {
+            if oy < -18.0 {
+                if let Some(cb) = toggle_cb_swipe_up.borrow().clone() {
+                    cb(true);
+                }
+            }
+        });
+        collapsed_tab.add_controller(tab_swipe);
+
+        let root_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root_box.set_valign(gtk::Align::End);
+        root_box.set_halign(gtk::Align::Fill);
+        root_box.set_hexpand(true);
+        root_box.set_vexpand(false);
+        root_box.append(&revealer);
+        root_box.append(&collapsed_tab);
+
         Self {
+            root_box,
+            collapsed_tab,
             revealer,
             list_view,
+            sort_btn,
+            sort_lbl,
+            sort_descending,
+            evaluation_mode,
+            has_multiple_photos,
+            on_toggle_requested,
+            on_toggle_sort_direction,
             thumb_pool,
             active_pictures,
             pending_ids,
@@ -377,16 +529,70 @@ impl IrisFilmstrip {
         }
     }
 
-    pub fn widget(&self) -> &gtk::Revealer {
-        &self.revealer
+    pub fn widget(&self) -> &gtk::Box {
+        &self.root_box
     }
 
     pub fn is_revealed(&self) -> bool {
-        self.revealer.reveals_child()
+        self.revealer.reveals_child() && self.has_multiple_photos.get()
     }
 
     pub fn set_revealed(&self, revealed: bool) {
-        self.revealer.set_reveal_child(revealed);
+        let multi = self.has_multiple_photos.get();
+        let show_strip = multi && revealed;
+        self.revealer.set_reveal_child(show_strip);
+        self.collapsed_tab.set_visible(multi && !revealed);
+    }
+
+    pub fn set_has_multiple_photos(&self, multiple: bool) {
+        self.has_multiple_photos.set(multiple);
+        let desired_open = self.revealer.reveals_child();
+        if !multiple {
+            self.revealer.set_reveal_child(false);
+            self.collapsed_tab.set_visible(false);
+        } else {
+            self.set_revealed(desired_open);
+        }
+    }
+
+    pub fn has_multiple_photos(&self) -> bool {
+        self.has_multiple_photos.get()
+    }
+
+    pub fn set_sort_descending(&self, descending: bool) {
+        self.sort_descending.set(descending);
+        if descending {
+            self.sort_btn.add_css_class("iris-filmstrip-sort-desc");
+            self.sort_lbl.set_text("Z-A");
+            self.sort_btn
+                .set_tooltip_text(Some("Inverti ordine (Z–A attivo, premi S)"));
+        } else {
+            self.sort_btn.remove_css_class("iris-filmstrip-sort-desc");
+            self.sort_lbl.set_text("A-Z");
+            self.sort_btn
+                .set_tooltip_text(Some("Inverti ordine (A–Z attivo, premi S)"));
+        }
+    }
+
+    pub fn connect_toggle_sort_direction<F: Fn() + 'static>(&self, cb: F) {
+        *self.on_toggle_sort_direction.borrow_mut() = Some(Rc::new(cb));
+    }
+
+    pub fn set_evaluation_mode(&self, enabled: bool) {
+        self.evaluation_mode.set(enabled);
+        let bound_pos: Vec<PhotoObject> = self
+            .handlers
+            .borrow()
+            .values()
+            .map(|(po, _, _)| po.clone())
+            .collect();
+        for po in bound_pos {
+            po.notify("target-sync-state");
+        }
+    }
+
+    pub fn connect_toggle_requested<F: Fn(bool) + 'static>(&self, cb: F) {
+        *self.on_toggle_requested.borrow_mut() = Some(Rc::new(cb));
     }
 
     pub fn scroll_to_index(&self, idx: u32) {

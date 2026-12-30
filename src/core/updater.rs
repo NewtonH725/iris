@@ -26,20 +26,79 @@ pub const GITHUB_REPO: &str = "NewtonH725/iris";
 
 pub const LINUX_ASSET_NAME: &str = "iris-linux-x86_64.tar.gz";
 pub const LINUX_CHECKSUM_NAME: &str = "iris-linux-x86_64.tar.gz.sha256";
+pub const LINUX_SIGNATURE_NAME: &str = "iris-linux-x86_64.tar.gz.minisig";
 pub const WINDOWS_ASSET_NAME: &str = "Iris-Setup-x86_64.exe";
 pub const WINDOWS_CHECKSUM_NAME: &str = "Iris-Setup-x86_64.exe.sha256";
+pub const WINDOWS_SIGNATURE_NAME: &str = "Iris-Setup-x86_64.exe.minisig";
+
+/// Minisign Ed25519 public key (single base64 line starting with `RW...`) used to authenticate
+/// official GitHub Release binaries. Leave empty until generated with `minisign -G`; once set,
+/// `.minisig` signature verification becomes mandatory on every update.
+pub const RELEASE_SIGNING_PUBLIC_KEY: &str = "";
 
 #[cfg(not(target_os = "windows"))]
 pub const ASSET_NAME: &str = LINUX_ASSET_NAME;
 #[cfg(not(target_os = "windows"))]
 pub const CHECKSUM_NAME: &str = LINUX_CHECKSUM_NAME;
+#[cfg(not(target_os = "windows"))]
+pub const SIGNATURE_NAME: &str = LINUX_SIGNATURE_NAME;
 
 #[cfg(target_os = "windows")]
 pub const ASSET_NAME: &str = WINDOWS_ASSET_NAME;
 #[cfg(target_os = "windows")]
 pub const CHECKSUM_NAME: &str = WINDOWS_CHECKSUM_NAME;
+#[cfg(target_os = "windows")]
+pub const SIGNATURE_NAME: &str = WINDOWS_SIGNATURE_NAME;
 
 const CHECK_TIMEOUT_SECS: u64 = 5;
+const MAX_REDIRECTS: u32 = 5;
+const MAX_API_JSON_BYTES: u64 = 1024 * 1024;
+const MAX_CHECKSUM_DOWNLOAD_BYTES: u64 = 16 * 1024;
+const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
+#[cfg(not(target_os = "windows"))]
+const MAX_EXTRACTED_FILE_BYTES: u64 = 150 * 1024 * 1024;
+
+fn build_http_agent(timeout_secs: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(MAX_REDIRECTS)
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+}
+
+/// Returns true when a Minisign Ed25519 public key has been embedded into the binary.
+pub fn is_signing_key_configured() -> bool {
+    !RELEASE_SIGNING_PUBLIC_KEY.trim().is_empty()
+}
+
+/// Validates that a release download URL uses HTTPS and points exclusively to GitHub's official
+/// release/CDN domains (`github.com` or `*.githubusercontent.com`), blocking HTTP downgrade
+/// and open-redirect / userinfo tricks.
+pub fn validate_github_download_url(url: &str) -> IrisResult<()> {
+    let rest = url.strip_prefix("https://").ok_or_else(|| {
+        IrisError::Updater(format!("Download URL must use https:// (got '{url}')"))
+    })?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(IrisError::Updater(format!(
+            "Invalid download URL authority: '{url}'"
+        )));
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let allowed = host == "github.com"
+        || host == "api.github.com"
+        || host == "githubusercontent.com"
+        || host.ends_with(".githubusercontent.com");
+    if !allowed {
+        return Err(IrisError::Updater(format!(
+            "Untrusted download host '{host}' in URL '{url}'"
+        )));
+    }
+    Ok(())
+}
 
 /// Returns `(asset_name, checksum_name)` for the given target OS.
 pub const fn release_asset_names(is_windows: bool) -> (&'static str, &'static str) {
@@ -58,6 +117,7 @@ pub struct ReleaseInfo {
     pub release_notes: String,
     pub download_url: String,
     pub checksum_url: String,
+    pub signature_url: Option<String>,
     pub html_url: String,
 }
 
@@ -76,17 +136,25 @@ struct GitHubAssetDto {
 }
 
 /// Removes leftover temporary update artifacts from previous update runs.
-/// On Windows, cleans `%TEMP%\iris-update\`.
+/// On Windows, cleans `%TEMP%\iris-update*`.
 pub fn cleanup_old_update_files() {
     #[cfg(target_os = "windows")]
     {
-        cleanup_dir_if_exists(&windows_update_dir());
+        cleanup_dir_if_exists(&std::env::temp_dir().join("iris-update"));
+        if let Ok(rd) = fs::read_dir(std::env::temp_dir()) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("iris-update-") {
+                    cleanup_dir_if_exists(&entry.path());
+                }
+            }
+        }
     }
 }
 
 #[cfg(target_os = "windows")]
 fn windows_update_dir() -> PathBuf {
-    std::env::temp_dir().join("iris-update")
+    std::env::temp_dir().join(format!("iris-update-{}", std::process::id()))
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -100,17 +168,30 @@ fn cleanup_dir_if_exists(dir: &Path) {
 /// Uses a 5-second timeout so offline launches are never blocked.
 pub fn check_for_updates() -> IrisResult<Option<ReleaseInfo>> {
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+    validate_github_download_url(&url)?;
     let user_agent = format!("iris/{}", env!("CARGO_PKG_VERSION"));
+    let agent = build_http_agent(CHECK_TIMEOUT_SECS);
 
-    let resp = ureq::get(&url)
+    let resp = agent
+        .get(&url)
         .set("User-Agent", &user_agent)
         .set("Accept", "application/vnd.github+json")
-        .timeout(Duration::from_secs(CHECK_TIMEOUT_SECS))
         .call()
         .map_err(|e| IrisError::Updater(format!("GitHub API request failed: {e}")))?;
+    validate_github_download_url(resp.get_url())?;
 
-    let dto: GitHubReleaseDto = resp
-        .into_json()
+    let mut body_bytes = Vec::new();
+    resp.into_reader()
+        .take(MAX_API_JSON_BYTES + 1)
+        .read_to_end(&mut body_bytes)
+        .map_err(|e| IrisError::Updater(format!("Failed reading GitHub API response: {e}")))?;
+    if body_bytes.len() as u64 > MAX_API_JSON_BYTES {
+        return Err(IrisError::Updater(format!(
+            "GitHub API response exceeds max allowed {MAX_API_JSON_BYTES} bytes"
+        )));
+    }
+
+    let dto: GitHubReleaseDto = serde_json::from_slice(&body_bytes)
         .map_err(|e| IrisError::Updater(format!("Invalid GitHub JSON response: {e}")))?;
 
     parse_release_if_newer(env!("CARGO_PKG_VERSION"), dto)
@@ -121,7 +202,13 @@ fn parse_release_if_newer(
     current_version_str: &str,
     dto: GitHubReleaseDto,
 ) -> IrisResult<Option<ReleaseInfo>> {
-    parse_release_for_assets(current_version_str, dto, ASSET_NAME, CHECKSUM_NAME)
+    parse_release_for_assets(
+        current_version_str,
+        dto,
+        ASSET_NAME,
+        CHECKSUM_NAME,
+        SIGNATURE_NAME,
+    )
 }
 
 fn parse_release_for_assets(
@@ -129,6 +216,7 @@ fn parse_release_for_assets(
     dto: GitHubReleaseDto,
     asset_name: &str,
     checksum_name: &str,
+    signature_name: &str,
 ) -> IrisResult<Option<ReleaseInfo>> {
     let current = Version::parse(current_version_str)
         .map_err(|e| IrisError::Updater(format!("Invalid local SemVer: {e}")))?;
@@ -147,6 +235,7 @@ fn parse_release_for_assets(
         .find(|a| a.name == asset_name)
         .map(|a| a.browser_download_url.clone())
         .ok_or_else(|| IrisError::Updater(format!("Release missing asset '{asset_name}'")))?;
+    validate_github_download_url(&download_url)?;
 
     let checksum_url = dto
         .assets
@@ -154,6 +243,21 @@ fn parse_release_for_assets(
         .find(|a| a.name == checksum_name)
         .map(|a| a.browser_download_url.clone())
         .ok_or_else(|| IrisError::Updater(format!("Release missing asset '{checksum_name}'")))?;
+    validate_github_download_url(&checksum_url)?;
+
+    let signature_url = dto
+        .assets
+        .iter()
+        .find(|a| a.name == signature_name)
+        .map(|a| a.browser_download_url.clone());
+
+    if let Some(ref sig_url) = signature_url {
+        validate_github_download_url(sig_url)?;
+    } else if is_signing_key_configured() {
+        return Err(IrisError::Updater(format!(
+            "Release missing mandatory Ed25519 signature '{signature_name}'"
+        )));
+    }
 
     Ok(Some(ReleaseInfo {
         version: remote.to_string(),
@@ -161,6 +265,7 @@ fn parse_release_for_assets(
         release_notes: dto.body.unwrap_or_default(),
         download_url,
         checksum_url,
+        signature_url,
         html_url: dto.html_url,
     }))
 }
@@ -193,9 +298,10 @@ where
         .parent()
         .ok_or_else(|| IrisError::InvalidPath(current_exe.display().to_string()))?;
 
-    let staging_dir = exe_dir.join(".iris-update-staging");
+    let staging_dir = exe_dir.join(format!(".iris-update-staging-{}", std::process::id()));
     cleanup_dir_if_exists(&staging_dir);
     fs::create_dir_all(&staging_dir)?;
+    let _ = fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700));
 
     let res = install_into_target(&staging_dir, &current_exe, info, &mut progress_cb);
     let _ = fs::remove_dir_all(&staging_dir);
@@ -218,20 +324,42 @@ where
     let checksum_path = update_dir.join(CHECKSUM_NAME);
 
     progress_cb(0.05, "Download checksum SHA256...");
-    download_to_file_with_progress(&info.checksum_url, &checksum_path, |_| {})?;
+    download_to_file_with_progress(
+        &info.checksum_url,
+        &checksum_path,
+        MAX_CHECKSUM_DOWNLOAD_BYTES,
+        |_| {},
+    )?;
     let expected_sha = parse_sha256_file(&fs::read_to_string(&checksum_path)?)?;
 
     progress_cb(0.15, "Download installer Iris...");
-    download_to_file_with_progress(&info.download_url, &installer_path, |frac| {
-        if let Some(f) = frac {
-            let scaled = 0.15 + f.clamp(0.0, 1.0) * 0.65;
-            let pct = (f.clamp(0.0, 1.0) * 100.0).round() as u32;
-            progress_cb(scaled, &format!("Download installer Iris... {pct}%"));
-        }
-    })?;
+    download_to_file_with_progress(
+        &info.download_url,
+        &installer_path,
+        MAX_UPDATE_DOWNLOAD_BYTES,
+        |frac| {
+            if let Some(f) = frac {
+                let scaled = 0.15 + f.clamp(0.0, 1.0) * 0.65;
+                let pct = (f.clamp(0.0, 1.0) * 100.0).round() as u32;
+                progress_cb(scaled, &format!("Download installer Iris... {pct}%"));
+            }
+        },
+    )?;
 
     progress_cb(0.85, "Verifica integrità SHA256...");
     verify_file_sha256_or_delete(&installer_path, &expected_sha)?;
+
+    if is_signing_key_configured() {
+        let sig_url = info.signature_url.as_deref().ok_or_else(|| {
+            let _ = fs::remove_file(&installer_path);
+            IrisError::Updater("Missing mandatory Ed25519 signature URL".to_string())
+        })?;
+        progress_cb(0.90, "Verifica firma crittografica Ed25519...");
+        let sig_path = update_dir.join(SIGNATURE_NAME);
+        download_to_file_with_progress(sig_url, &sig_path, MAX_CHECKSUM_DOWNLOAD_BYTES, |_| {})?;
+        let sig_contents = fs::read_to_string(&sig_path)?;
+        verify_file_minisign_or_delete(&installer_path, &sig_contents, RELEASE_SIGNING_PUBLIC_KEY)?;
+    }
 
     progress_cb(0.95, "Avvio installer di aggiornamento...");
     const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -276,20 +404,42 @@ where
     let checksum_path = staging_dir.join(CHECKSUM_NAME);
 
     progress_cb(0.10, "Download checksum SHA256...");
-    download_to_file_with_progress(&info.checksum_url, &checksum_path, |_| {})?;
+    download_to_file_with_progress(
+        &info.checksum_url,
+        &checksum_path,
+        MAX_CHECKSUM_DOWNLOAD_BYTES,
+        |_| {},
+    )?;
     let expected_sha = parse_sha256_file(&fs::read_to_string(&checksum_path)?)?;
 
     progress_cb(0.20, "Download archivio release...");
-    download_to_file_with_progress(&info.download_url, &archive_path, |frac| {
-        if let Some(f) = frac {
-            let scaled = 0.20 + f.clamp(0.0, 1.0) * 0.50;
-            let pct = (f.clamp(0.0, 1.0) * 100.0).round() as u32;
-            progress_cb(scaled, &format!("Download archivio release... {pct}%"));
-        }
-    })?;
+    download_to_file_with_progress(
+        &info.download_url,
+        &archive_path,
+        MAX_UPDATE_DOWNLOAD_BYTES,
+        |frac| {
+            if let Some(f) = frac {
+                let scaled = 0.20 + f.clamp(0.0, 1.0) * 0.50;
+                let pct = (f.clamp(0.0, 1.0) * 100.0).round() as u32;
+                progress_cb(scaled, &format!("Download archivio release... {pct}%"));
+            }
+        },
+    )?;
 
     progress_cb(0.75, "Verifica integrità SHA256...");
     verify_file_sha256_or_delete(&archive_path, &expected_sha)?;
+
+    if is_signing_key_configured() {
+        let sig_url = info.signature_url.as_deref().ok_or_else(|| {
+            let _ = fs::remove_file(&archive_path);
+            IrisError::Updater("Missing mandatory Ed25519 signature URL".to_string())
+        })?;
+        progress_cb(0.82, "Verifica firma crittografica Ed25519...");
+        let sig_path = staging_dir.join(SIGNATURE_NAME);
+        download_to_file_with_progress(sig_url, &sig_path, MAX_CHECKSUM_DOWNLOAD_BYTES, |_| {})?;
+        let sig_contents = fs::read_to_string(&sig_path)?;
+        verify_file_minisign_or_delete(&archive_path, &sig_contents, RELEASE_SIGNING_PUBLIC_KEY)?;
+    }
 
     progress_cb(0.88, "Estrazione binario...");
     let extracted = extract_release_assets_from_tar_gz(&archive_path, staging_dir)?;
@@ -385,21 +535,38 @@ fn upsert_desktop_version(contents: &str, version: &str) -> String {
     out
 }
 
-fn download_to_file_with_progress<F>(url: &str, dest: &Path, mut on_progress: F) -> IrisResult<()>
+fn download_to_file_with_progress<F>(
+    url: &str,
+    dest: &Path,
+    max_bytes: u64,
+    mut on_progress: F,
+) -> IrisResult<()>
 where
     F: FnMut(Option<f64>),
 {
+    validate_github_download_url(url)?;
     let user_agent = format!("iris/{}", env!("CARGO_PKG_VERSION"));
-    let resp = ureq::get(url)
+    let agent = build_http_agent(120);
+    let resp = agent
+        .get(url)
         .set("User-Agent", &user_agent)
-        .timeout(Duration::from_secs(120))
         .call()
         .map_err(|e| IrisError::Updater(format!("Download failed ({url}): {e}")))?;
+
+    // Re-validate final URL after HTTP redirects to prevent HTTPS downgrade or host escape.
+    validate_github_download_url(resp.get_url())?;
 
     let total_len = resp
         .header("Content-Length")
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&n| n > 0);
+    if let Some(total) = total_len {
+        if total > max_bytes {
+            return Err(IrisError::Updater(format!(
+                "Download size {total} exceeds maximum allowed {max_bytes} bytes"
+            )));
+        }
+    }
 
     let mut reader = resp.into_reader();
     let mut out = File::create(dest)?;
@@ -412,8 +579,15 @@ where
         if n == 0 {
             break;
         }
+        downloaded = downloaded.saturating_add(n as u64);
+        if downloaded > max_bytes {
+            drop(out);
+            let _ = fs::remove_file(dest);
+            return Err(IrisError::Updater(format!(
+                "Download exceeded maximum allowed {max_bytes} bytes"
+            )));
+        }
         out.write_all(&buf[..n])?;
-        downloaded += n as u64;
 
         if let Some(total) = total_len {
             let frac = (downloaded as f64 / total as f64).min(1.0);
@@ -475,6 +649,51 @@ pub fn verify_file_sha256_or_delete(file_path: &Path, expected_sha: &str) -> Iri
     Ok(())
 }
 
+/// Verifies `file_path` against a Minisign Ed25519 signature (`sig_contents`) using `public_key_str`.
+/// Deletes `file_path` immediately if verification fails.
+pub fn verify_file_minisign_or_delete(
+    file_path: &Path,
+    sig_contents: &str,
+    public_key_str: &str,
+) -> IrisResult<()> {
+    let trimmed_pk = public_key_str.trim();
+    let pk = if trimmed_pk.contains('\n') {
+        minisign_verify::PublicKey::decode(trimmed_pk)
+    } else {
+        minisign_verify::PublicKey::from_base64(trimmed_pk)
+    }
+    .map_err(|e| IrisError::Updater(format!("Invalid Minisign public key: {e}")))?;
+
+    let signature = minisign_verify::Signature::decode(sig_contents).map_err(|e| {
+        let _ = fs::remove_file(file_path);
+        IrisError::Updater(format!("Invalid Minisign signature format: {e}"))
+    })?;
+
+    let mut file = File::open(file_path)?;
+    let mut verifier = pk.verify_stream(&signature).map_err(|e| {
+        let _ = fs::remove_file(file_path);
+        IrisError::Updater(format!("Failed to initialize Ed25519 verifier: {e}"))
+    })?;
+
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        verifier.update(&buf[..n]);
+    }
+
+    if let Err(e) = verifier.finalize() {
+        let _ = fs::remove_file(file_path);
+        return Err(IrisError::Updater(format!(
+            "Ed25519 signature verification failed: {e}"
+        )));
+    }
+
+    Ok(())
+}
+
 #[cfg(not(target_os = "windows"))]
 fn extract_release_assets_from_tar_gz(
     archive_path: &Path,
@@ -490,6 +709,16 @@ fn extract_release_assets_from_tar_gz(
 
     for entry_res in archive.entries()? {
         let mut entry = entry_res?;
+        // Reject symlinks, hardlinks, devices, or directories masquerading as release assets.
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let entry_size = entry.header().size()?;
+        if entry_size > MAX_EXTRACTED_FILE_BYTES {
+            return Err(IrisError::Updater(format!(
+                "Archive entry exceeds max allowed size ({entry_size} bytes)"
+            )));
+        }
         let entry_path = entry.path()?.into_owned();
         if let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) {
             match name {
@@ -570,38 +799,60 @@ mod tests {
             assets: vec![
                 GitHubAssetDto {
                     name: LINUX_ASSET_NAME.to_string(),
-                    browser_download_url: "https://example.com/iris-linux-x86_64.tar.gz"
-                        .to_string(),
+                    browser_download_url:
+                        "https://github.com/NewtonH725/iris/releases/download/v1.4.0/iris-linux-x86_64.tar.gz"
+                            .to_string(),
                 },
                 GitHubAssetDto {
                     name: LINUX_CHECKSUM_NAME.to_string(),
-                    browser_download_url: "https://example.com/iris-linux-x86_64.tar.gz.sha256"
-                        .to_string(),
+                    browser_download_url:
+                        "https://github.com/NewtonH725/iris/releases/download/v1.4.0/iris-linux-x86_64.tar.gz.sha256"
+                            .to_string(),
                 },
                 GitHubAssetDto {
                     name: WINDOWS_ASSET_NAME.to_string(),
-                    browser_download_url: "https://example.com/Iris-Setup-x86_64.exe".to_string(),
+                    browser_download_url:
+                        "https://github.com/NewtonH725/iris/releases/download/v1.4.0/Iris-Setup-x86_64.exe"
+                            .to_string(),
                 },
                 GitHubAssetDto {
                     name: WINDOWS_CHECKSUM_NAME.to_string(),
-                    browser_download_url: "https://example.com/Iris-Setup-x86_64.exe.sha256"
-                        .to_string(),
+                    browser_download_url:
+                        "https://github.com/NewtonH725/iris/releases/download/v1.4.0/Iris-Setup-x86_64.exe.sha256"
+                            .to_string(),
                 },
             ],
         };
 
         let (win_asset, win_sha) = release_asset_names(true);
-        let win_info = parse_release_for_assets("1.3.0", dto, win_asset, win_sha)
-            .expect("parse windows release")
-            .expect("newer release");
+        let win_info =
+            parse_release_for_assets("1.3.0", dto, win_asset, win_sha, WINDOWS_SIGNATURE_NAME)
+                .expect("parse windows release")
+                .expect("newer release");
         assert_eq!(
             win_info.download_url,
-            "https://example.com/Iris-Setup-x86_64.exe"
+            "https://github.com/NewtonH725/iris/releases/download/v1.4.0/Iris-Setup-x86_64.exe"
         );
         assert_eq!(
             win_info.checksum_url,
-            "https://example.com/Iris-Setup-x86_64.exe.sha256"
+            "https://github.com/NewtonH725/iris/releases/download/v1.4.0/Iris-Setup-x86_64.exe.sha256"
         );
+    }
+
+    #[test]
+    fn test_validate_github_download_url_security() {
+        assert!(validate_github_download_url(
+            "https://github.com/NewtonH725/iris/releases/download/v1.7.3/iris-linux-x86_64.tar.gz"
+        )
+        .is_ok());
+        assert!(validate_github_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-123/asset"
+        )
+        .is_ok());
+        assert!(validate_github_download_url("http://github.com/NewtonH725/iris/file").is_err());
+        assert!(validate_github_download_url("https://evil.example.com/iris.tar.gz").is_err());
+        assert!(validate_github_download_url("https://github.com@evil.com/iris.tar.gz").is_err());
+        assert!(validate_github_download_url("https://notgithub.com/iris.tar.gz").is_err());
     }
 
     #[test]
@@ -613,11 +864,15 @@ mod tests {
             assets: vec![
                 GitHubAssetDto {
                     name: ASSET_NAME.to_string(),
-                    browser_download_url: "https://example.com/asset".to_string(),
+                    browser_download_url:
+                        "https://github.com/NewtonH725/iris/releases/download/v0.2.0/asset"
+                            .to_string(),
                 },
                 GitHubAssetDto {
                     name: CHECKSUM_NAME.to_string(),
-                    browser_download_url: "https://example.com/asset.sha256".to_string(),
+                    browser_download_url:
+                        "https://github.com/NewtonH725/iris/releases/download/v0.2.0/asset.sha256"
+                            .to_string(),
                 },
             ],
         };
@@ -629,7 +884,7 @@ mod tests {
         let same_dto = GitHubReleaseDto {
             tag_name: "v0.1.0".to_string(),
             body: None,
-            html_url: "https://example.com".to_string(),
+            html_url: "https://github.com/NewtonH725/iris/releases/tag/v0.1.0".to_string(),
             assets: vec![],
         };
         let same = parse_release_if_newer("0.1.0", same_dto).expect("parse same");

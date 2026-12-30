@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::core::types::{
@@ -11,6 +12,7 @@ use crate::core::xmp::{update_or_create_xmp_xml, write_xml_atomic_to_path};
 
 pub const SELECTED_DIR_NAME: &str = "Selezionate";
 const MAX_UNDO_STACK: usize = 30;
+static COPY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Record of a trashed asset for Undo.
 #[derive(Debug, Clone)]
@@ -285,6 +287,7 @@ fn move_file_cross_fs(src: &Path, dest: &Path) -> IrisResult<()> {
 pub fn copy_single_asset_to_target_verified(
     asset: &PhotoAsset,
     include_jpg: bool,
+    write_xmp: bool,
     latest_metadata: CullingMetadata,
     dest_dir: &Path,
     is_cancelled: &dyn Fn() -> bool,
@@ -394,7 +397,8 @@ pub fn copy_single_asset_to_target_verified(
             }
         }
 
-        if asset.xmp_path.is_some() || latest_metadata != CullingMetadata::default() {
+        if write_xmp && (asset.xmp_path.is_some() || latest_metadata != CullingMetadata::default())
+        {
             if is_cancelled() {
                 return Err(IrisError::Cancelled);
             }
@@ -448,11 +452,16 @@ fn copy_file_atomic_verified(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("copy.bin");
-    let tmp_path = parent.join(format!(".{file_name}.iris_tmp"));
+    let pid = std::process::id();
+    let seq = COPY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.iris_tmp-{pid}-{seq}"));
 
     let write_res = (|| -> IrisResult<()> {
         let mut input = File::open(src)?;
-        let mut output = File::create(&tmp_path)?;
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         let mut buf = [0u8; 64 * 1024];
         let mut total: u64 = 0;
 
@@ -552,7 +561,7 @@ pub fn remove_target_refs_verified(target_refs: &[TargetFileRef]) -> IrisResult<
         }
         let is_xmp = tref.name.to_ascii_lowercase().ends_with(".xmp");
         let current_len = fs::metadata(&tref.path).map(|m| m.len()).unwrap_or(0);
-        if is_xmp || tref.size_bytes == 0 || current_len == tref.size_bytes {
+        if is_xmp || current_len == tref.size_bytes {
             fs::remove_file(&tref.path)?;
             removed += 1;
         }
@@ -808,7 +817,7 @@ mod tests {
             pick: PickFlag::Picked,
         };
         let refs =
-            copy_single_asset_to_target_verified(&asset, false, meta, &target_dir, &|| false)
+            copy_single_asset_to_target_verified(&asset, false, true, meta, &target_dir, &|| false)
                 .expect("direct copy");
         assert!(target_dir.join("DSCF3001.RAF").exists());
         assert!(!target_dir.join("DSCF3001.JPG").exists());
@@ -853,7 +862,7 @@ mod tests {
         // 4. Cancellation during copy cleans up temp & created files
         let cancel_flag = AtomicBool::new(true);
         let cancel_err =
-            copy_single_asset_to_target_verified(&asset, true, meta, &target_dir, &|| {
+            copy_single_asset_to_target_verified(&asset, true, true, meta, &target_dir, &|| {
                 cancel_flag.load(Ordering::Relaxed)
             })
             .expect_err("cancelled copy must err");
@@ -896,12 +905,55 @@ mod tests {
             pick: PickFlag::Picked,
         };
         let refs =
-            copy_single_asset_to_target_verified(&asset, false, meta, &target_dir, &|| false)
+            copy_single_asset_to_target_verified(&asset, false, true, meta, &target_dir, &|| false)
                 .expect("copy with collision");
         let names: Vec<&str> = refs.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["DSCF4001_1.RAF", "DSCF4001_1.xmp"]);
         assert!(target_dir.join("DSCF4001_1.RAF").exists());
         assert!(target_dir.join("DSCF4001_1.xmp").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_direct_target_copy_backup_first_skips_xmp() {
+        use crate::core::types::PickFlag;
+
+        let dir = make_temp_dir("backup_first_no_xmp");
+        let src_dir = dir.join("src");
+        let target_dir = dir.join("target");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+
+        let raw = src_dir.join("DSCF5001.RAF");
+        let xmp = src_dir.join("DSCF5001.xmp");
+        fs::write(&raw, vec![4u8; 1024]).expect("write raw");
+        fs::write(&xmp, b"<x:xmpmeta/>").expect("write xmp");
+
+        let asset = PhotoAsset {
+            id: 12,
+            stem: "DSCF5001".to_string(),
+            raw_path: Some(raw),
+            jpg_path: None,
+            xmp_path: Some(xmp),
+            kind: AssetKind::RawOnly,
+            file_size_bytes: 1024,
+            modified_ts: 0,
+            culling: CullingMetadata::default(),
+        };
+
+        let meta = CullingMetadata {
+            rating: 5,
+            pick: PickFlag::Picked,
+        };
+        let refs =
+            copy_single_asset_to_target_verified(&asset, false, false, meta, &target_dir, &|| {
+                false
+            })
+            .expect("backup-first copy");
+        let names: Vec<&str> = refs.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["DSCF5001.RAF"]);
+        assert!(target_dir.join("DSCF5001.RAF").exists());
+        assert!(!target_dir.join("DSCF5001.xmp").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

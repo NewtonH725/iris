@@ -1,10 +1,15 @@
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::core::types::{IrisError, IrisResult};
+
+static CFG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Sentinel stored in `selected_target_dir` when the user explicitly selects `<source_dir>/Selezionate`.
 pub const LOCAL_SELEZIONATE_SENTINEL: &str = "__LOCAL_SELEZIONATE__";
@@ -26,6 +31,8 @@ pub struct AppConfig {
     pub copy_include_jpg: bool,
     pub auto_advance_on_pick: bool,
     pub quick_cull_mode: bool,
+    pub evaluation_mode: bool,
+    pub last_opened_folder: Option<PathBuf>,
 }
 
 impl Default for AppConfig {
@@ -43,6 +50,8 @@ impl Default for AppConfig {
             copy_include_jpg: true,
             auto_advance_on_pick: false,
             quick_cull_mode: false,
+            evaluation_mode: false,
+            last_opened_folder: None,
         }
     }
 }
@@ -137,20 +146,37 @@ impl AppConfig {
             .ok_or_else(|| IrisError::InvalidPath(path.display().to_string()))?;
         if !parent.exists() {
             fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
 
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| IrisError::InvalidPath(format!("JSON serialize error: {e}")))?;
 
-        let tmp_path = parent.join(".config.json.iris-tmp");
-        {
-            let mut f = File::create(&tmp_path)?;
+        let pid = std::process::id();
+        let seq = CFG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".config.json.iris-tmp-{pid}-{seq}"));
+        let write_res = (|| -> IrisResult<()> {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let mut f = opts.open(&tmp_path)?;
             f.write_all(json.as_bytes())?;
             f.write_all(b"\n")?;
             f.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
 
-        fs::rename(&tmp_path, path)?;
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
         Ok(())
     }
 }
@@ -193,6 +219,8 @@ mod tests {
             copy_include_jpg: false,
             auto_advance_on_pick: true,
             quick_cull_mode: true,
+            evaluation_mode: true,
+            last_opened_folder: Some(PathBuf::from("/tmp/iris_last_folder")),
         };
         custom.save_to_path(&cfg_path).expect("save config");
         let loaded = AppConfig::load_from_path(&cfg_path);
@@ -215,6 +243,8 @@ mod tests {
         assert!(legacy_loaded.copy_include_jpg);
         assert!(!legacy_loaded.auto_advance_on_pick);
         assert!(!legacy_loaded.quick_cull_mode);
+        assert!(!legacy_loaded.evaluation_mode);
+        assert_eq!(legacy_loaded.last_opened_folder, None);
         assert!(legacy_loaded.exif_panel_open);
 
         // Corrupt JSON -> defaults

@@ -1,11 +1,13 @@
 pub mod app;
 pub mod canvas;
+pub mod culling_dock;
 pub mod exif_panel;
 pub mod filmstrip;
 pub mod grid_view;
 pub mod guide_dialog;
 pub mod histogram_widget;
 pub mod photo_object;
+pub mod settings_dialog;
 pub mod shortcuts_dialog;
 pub mod update_dialog;
 pub mod window;

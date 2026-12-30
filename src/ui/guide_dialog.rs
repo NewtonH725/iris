@@ -95,11 +95,11 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
         steps: &[
             StepItem {
                 text: "Alterna tra Adatta (Fit) e 100% pixel-accurate sul cursore",
-                keys: &["Z", "Click"],
+                keys: &["Z", "Doppio click/tap"],
             },
             StepItem {
                 text: "Verifica temporanea al 100% sul punto del cursore",
-                keys: &["Click lungo"],
+                keys: &["Click/Tap lungo"],
             },
             StepItem {
                 text: "Zoom continuo o spostamento (pan) dell'immagine ingrandita",
@@ -109,65 +109,65 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
     },
     GuideSection {
         id: "culling",
-        nav_title: "Culling & Sidecar .xmp",
+        nav_title: "Backup-First & Valutazione",
         icon_name: "starred-symbolic",
-        heading: "Culling & Salvataggio .xmp Non Distruttivo",
-        intro: "Ogni valutazione viene salvata atomicamente nel sidecar .xmp compatibile con Lightroom, darktable e digiKam: i file RAW originali restano sempre intatti.",
+        heading: "Workflow Backup-First & Modalità Valutativa (.xmp)",
+        intro: "Di default Iris adotta il flusso Backup-First: nessuna scrittura .xmp finché non attivi la Modalità valutativa. Premi Spazio (o Swipe Su su touch) per copiare subito nella cartella Target, oppure Backspace (Swipe Giù) per rimuovere il backup.",
         image_bytes: Some(include_bytes!("../../assets/guide/03_culling_xmp.svg")),
         callouts: &[
             CalloutItem {
                 num: "1",
-                title: "Flag Pick / Scartata",
-                detail: "Bordo verde per le foto Picked, rosso per le Scartate e bordo giallo sulla foto selezionata.",
+                title: "Backup diretto in Target (Spazio / Backspace)",
+                detail: "Bordo verde e badge Backup sulle foto copiate in Target; in Griglia la pressione lunga esegue il toggle diretto.",
             },
             CalloutItem {
                 num: "2",
-                title: "Valutazione a stelle",
-                detail: "Assegna da 1 a 5 stelle da tastiera oppure cliccando le stelle nella pillola inferiore.",
+                title: "Modalità valutativa opzionale",
+                detail: "Attivabile dal menu o da Impostazioni: abilita stelle 0–5, FloatingCullingDock, filtri rating e sidecar .xmp non distruttivi.",
             },
             CalloutItem {
                 num: "3",
-                title: "Coppie RAW + JPG + XMP",
-                detail: "Le operazioni di culling e cestinamento agiscono in modo sincronizzato su tutta la coppia associata.",
+                title: "Coppie RAW + JPG",
+                detail: "Le operazioni di backup e cestinamento agiscono in modo sincronizzato su RAW e JPG abbinato.",
             },
         ],
         steps: &[
             StepItem {
-                text: "Contrassegna come Picked, Scartata o rimuovi il flag",
-                keys: &["P", "X", "U"],
+                text: "Copia in Target o rimuovi il backup dalla destinazione Target",
+                keys: &["Spazio", "Backspace"],
             },
             StepItem {
-                text: "Assegna stelle (1–5) oppure azzera la valutazione",
+                text: "Assegna stelle (1–5) o azzera (0) in Modalità valutativa",
                 keys: &["1–5", "0"],
             },
             StepItem {
-                text: "Sposta l'asset associato nel Cestino FreeDesktop o annulla l'ultima azione",
+                text: "Sposta l'asset associato nel Cestino di sistema o annulla l'ultima azione",
                 keys: &["Canc", "Ctrl+Z"],
             },
         ],
     },
     GuideSection {
         id: "filter-batch",
-        nav_title: "Filtra & Azioni Selezionate",
+        nav_title: "Filtra & Azioni Target",
         icon_name: "funnel-symbolic",
-        heading: "Filtra Foto & Azioni Selezionate",
-        intro: "Isola rapidamente gli scatti migliori tramite i filtri rapidi e copia o sposta in blocco tutte le foto selezionate mantenendo sempre unite le coppie RAW + JPG + XMP.",
+        heading: "Filtra Foto & Azioni Target / Selezionate",
+        intro: "In Modalità valutativa puoi filtrare per stelle (Tutte, ★ ≥ 1, ★ ≥ 3, ★ = 5) e copiare in blocco le foto con ★ ≥ 3, mantenendo sempre unite le coppie RAW + JPG + XMP.",
         image_bytes: Some(include_bytes!("../../assets/guide/04_filtri_e_azioni_batch.svg")),
         callouts: &[
             CalloutItem {
                 num: "1",
                 title: "Filtra foto (icona imbuto)",
-                detail: "Filtra per Tutte, Solo Picked, Nascondi Scartate o soglia stelle (≥ 1, ≥ 3, = 5). Si illumina in giallo quando attivo.",
+                detail: "Disponibile in Modalità valutativa: filtra per Tutte, ★ ≥ 1, ★ ≥ 3 o ★ = 5. Si illumina in giallo quando attivo.",
             },
             CalloutItem {
                 num: "2",
-                title: "Azioni Selezionate/ (icona copia)",
-                detail: "Copia o sposta in blocco le foto Picked o ≥ 3 stelle e mostra la cartella di destinazione attiva.",
+                title: "Azioni Target / Selezionate/ (icona copia)",
+                detail: "Mostra la cartella Target attiva, gestisce l'inclusione JPG, l'Auto-Advance, il retry delle copie fallite e la copia batch ★ ≥ 3.",
             },
             CalloutItem {
                 num: "3",
                 title: "Protezione collisioni",
-                detail: "Salta i file identici già presenti ed evita sovrascritture silenziose usando suffissi _1, _2…",
+                detail: "Confronto case-insensitive (FAT32/exFAT): salta i file identici già presenti ed evita sovrascritture usando suffissi _1, _2…",
             },
         ],
         steps: &[
@@ -183,16 +183,16 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
     },
     GuideSection {
         id: "menu-settings",
-        nav_title: "Cartella & Schermo Intero",
+        nav_title: "Impostazioni & Schermo Intero",
         icon_name: "open-menu-symbolic",
-        heading: "Cartella SELEZIONATE & Opzioni Schermo Intero",
-        intro: "Dal menu ad hamburger puoi scegliere una directory personalizzata per i file selezionati e configurare l'auto-hide della barra superiore a schermo intero. Le preferenze restano salvate tra le sessioni.",
+        heading: "Impostazioni & Manutenzione e Schermo Intero",
+        intro: "Dal menu ad hamburger puoi aprire Impostazioni & Manutenzione per configurare Modalità valutativa, Auto-Advance, copia JPG, auto-hide della barra superiore e pulizia della cache su disco.",
         image_bytes: Some(include_bytes!("../../assets/guide/05_menu_cartella_fullscreen.svg")),
         callouts: &[
             CalloutItem {
                 num: "1",
-                title: "Seleziona cartella SELEZIONATE…",
-                detail: "Scegli qualsiasi directory di destinazione persistente (o ripristina la sottocartella ./Selezionate dal menu Azioni Selezionate).",
+                title: "Impostazioni & Manutenzione…",
+                detail: "Gestisci flusso Backup & Target, aggiornamenti automatici e verifica/pulizia della cache miniature su disco.",
             },
             CalloutItem {
                 num: "2",
@@ -202,7 +202,7 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
             CalloutItem {
                 num: "3",
                 title: "Richiamo dal bordo superiore",
-                detail: "Porta il cursore contro il bordo superiore dello schermo per far riapparire subito la barra dei menù.",
+                detail: "Porta il cursore contro il bordo superiore dello schermo (o fai tap singolo) per far riapparire i controlli.",
             },
         ],
         steps: &[
@@ -211,7 +211,7 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
                 keys: &["F11", "F", "Esc"],
             },
             StepItem {
-                text: "Mostra o nascondi la pillola flottante inferiore con stelle e dati di scatto",
+                text: "Mostra o nascondi i controlli flottanti inferiori",
                 keys: &["Tab"],
             },
             StepItem {
@@ -266,11 +266,11 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
             },
             StepItem {
                 text: "Foto successiva / precedente / prima / ultima",
-                keys: &["→ / Spazio", "←", "Home", "Fine"],
+                keys: &["→", "←", "Home", "Fine"],
             },
             StepItem {
-                text: "Alterna Griglia-Singola / Filmstrip / EXIF / Pillola dati",
-                keys: &["G", "B", "I", "Tab"],
+                text: "Alterna Griglia-Singola / Filmstrip / Ordine A–Z↔Z–A / EXIF / Controlli",
+                keys: &["G", "B", "S", "I", "Tab"],
             },
             StepItem {
                 text: "Dimensione miniature in Vista Griglia",
@@ -285,16 +285,16 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
                 keys: &["F11 / F", "Esc"],
             },
             StepItem {
-                text: "Culling: Picked (+ copia Target) / Scartata / Rimuovi flag",
-                keys: &["P", "X", "U"],
+                text: "Backup in Target / Rimuovi backup da Target",
+                keys: &["Spazio", "Backspace"],
             },
             StepItem {
-                text: "Valutazione stelle (1–5) / Azzera stelle",
+                text: "Valutazione stelle (1–5) / Azzera (0) in Modalità valutativa",
                 keys: &["1–5", "0"],
             },
             StepItem {
-                text: "Modalità Quick Cull / Auto-Advance dopo Pick",
-                keys: &["Q", "Shift+A"],
+                text: "Auto-Advance dopo Backup",
+                keys: &["Shift+A"],
             },
             StepItem {
                 text: "Copia / Sposta coppia nella cartella Target",

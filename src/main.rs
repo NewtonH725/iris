@@ -6,6 +6,8 @@
 use std::backtrace::Backtrace;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -26,6 +28,10 @@ struct Cli {
     /// Check GitHub Releases for a newer version
     #[arg(long)]
     check_update: bool,
+
+    /// Internal sandboxed LibRaw worker mode (read-only confined subprocess)
+    #[arg(long, hide = true, value_name = "FILE")]
+    libraw_worker: Option<PathBuf>,
 
     /// Optional photo file or folder to open in the GUI
     #[arg(value_name = "PATH")]
@@ -55,6 +61,8 @@ fn iris_cache_dir() -> Option<PathBuf> {
 fn write_crash_log_entry(path: &Path, entry: &str) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
+        #[cfg(unix)]
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
     if let Ok(meta) = fs::metadata(path) {
         if meta.len() >= MAX_CRASH_LOG_BYTES {
@@ -62,7 +70,11 @@ fn write_crash_log_entry(path: &Path, entry: &str) {
             let _ = fs::rename(path, prev);
         }
     }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    if let Ok(mut file) = opts.open(path) {
         let _ = file.write_all(entry.as_bytes());
         let _ = file.flush();
     }
@@ -105,6 +117,13 @@ fn install_panic_hook() {
 }
 
 fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    // Fast path for the isolated LibRaw worker: avoid installing tracing/GUI hooks before Landlock.
+    if let Some(raw_file) = cli.libraw_worker {
+        return iris::core::sandbox::run_libraw_worker(&raw_file);
+    }
+
     install_panic_hook();
 
     #[cfg(target_os = "windows")]
@@ -116,8 +135,6 @@ fn main() -> ExitCode {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-
-    let cli = Cli::parse();
 
     if cli.check_update {
         return run_check_update();

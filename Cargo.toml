@@ -1,6 +1,6 @@
 [package]
 name = "iris"
-version = "1.7.3"
+version = "1.8.0"
 edition = "2021"
 description = "Fast native RAW photo viewer and culling tool for Linux and Windows"
 repository = "https://github.com/NewtonH725/iris"
@@ -20,6 +20,7 @@ image = { version = "0.25", default-features = false, features = ["png", "webp",
 kamadak-exif = "0.5"
 libadwaita = { version = "0.7", package = "libadwaita", features = ["v1_5"] }
 lru = "0.12"
+minisign-verify = "0.2"
 quick-xml = "0.37"
 rayon = "1.10"
 semver = "1.0"
@@ -33,6 +34,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 trash = "5.2"
 ureq = { version = "2.12", features = ["json"] }
 zune-jpeg = "0.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [build-dependencies]
 bindgen = "0.71"

@@ -29,6 +29,8 @@ use bindings::{
 };
 
 const MIN_THUMB_LONG_EDGE: u32 = 800;
+/// Upper bound on RAW file size accepted by `libraw_r` to prevent resource exhaustion.
+const MAX_RAW_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Output of `libraw_r` preview extraction or demosaic fallback.
 #[derive(Debug)]
@@ -210,11 +212,49 @@ fn check_rc(rc: c_int, op: &str) -> IrisResult<()> {
 
 /// Extracts the embedded JPEG preview if its long edge is `>= 800 px`;
 /// otherwise performs a fast half-size demosaic with camera white balance.
+///
+/// On Linux (outside unit tests and nested workers), delegates decoding to an isolated
+/// `--libraw-worker` subprocess confined with Landlock LSM (read-only on `path`) + seccomp-bpf.
 pub fn extract_preview_or_fallback(path: &Path) -> IrisResult<LibRawImageOutput> {
     let meta = std::fs::metadata(path)?;
     if meta.len() == 0 {
         return Err(IrisError::Decode(format!(
             "Empty RAW file (0 bytes): {}",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_RAW_FILE_BYTES {
+        return Err(IrisError::Decode(format!(
+            "RAW file exceeds max supported size ({} bytes): {}",
+            meta.len(),
+            path.display()
+        )));
+    }
+
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        if !crate::core::sandbox::is_sandbox_disabled_or_nested() {
+            return crate::core::sandbox::extract_preview_via_sandboxed_worker(path);
+        }
+    }
+
+    extract_preview_or_fallback_in_process(path)
+}
+
+/// In-process `libraw_r` preview extraction / half-size demosaic fallback.
+/// Invoked directly inside the sandboxed worker subprocess on Linux, or in-process on Windows/tests.
+pub fn extract_preview_or_fallback_in_process(path: &Path) -> IrisResult<LibRawImageOutput> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() == 0 {
+        return Err(IrisError::Decode(format!(
+            "Empty RAW file (0 bytes): {}",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_RAW_FILE_BYTES {
+        return Err(IrisError::Decode(format!(
+            "RAW file exceeds max supported size ({} bytes): {}",
+            meta.len(),
             path.display()
         )));
     }
