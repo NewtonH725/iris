@@ -29,7 +29,7 @@ use crate::core::scanner::{
 };
 use crate::core::sync_queue::{IoSyncQueue, SyncQueueEvent};
 use crate::core::target_matcher::{list_target_entries, match_assets_against_target};
-use crate::core::thumb_pool::ThumbnailWorkerPool;
+use crate::core::thumb_pool::{ThumbPrewarmer, ThumbProgress, ThumbnailWorkerPool};
 use crate::core::types::{
     CullingMetadata, DecodedImage, IrisError, IrisResult, PhotoAsset, PickFlag, TargetAssetStatus,
     TargetFileRef, TargetSyncState,
@@ -359,9 +359,11 @@ struct WindowState {
     undo: UndoManager,
     cache: Arc<ImageCache>,
     thumb_pool: Arc<ThumbnailWorkerPool>,
+    thumb_prewarmer: ThumbPrewarmer,
     active_decode_worker: ActiveDecodeWorker,
     decode_tx: async_channel::Sender<DecodeMsg>,
     extended_tx: async_channel::Sender<ExtendedMetaMsg>,
+    thumb_progress_tx: async_channel::Sender<ThumbProgress>,
     io_queue: Option<IoSyncQueue>,
     user_modified_asset_ids: HashSet<usize>,
     cancelled_copy_asset_ids: HashSet<usize>,
@@ -405,14 +407,6 @@ struct WindowState {
     filter_menu_btn: Option<gtk::MenuButton>,
     filter_btn_label: Option<gtk::Label>,
     filter_mode_btns: Vec<(FilterMode, gtk::Button)>,
-    batch_menu_btn: Option<gtk::MenuButton>,
-    batch_dest_label: Option<gtk::Label>,
-    batch_reset_btn: Option<gtk::Button>,
-    batch_include_jpg_btn: Option<gtk::Button>,
-    batch_auto_advance_btn: Option<gtk::Button>,
-    batch_remove_target_btn: Option<gtk::Button>,
-    batch_retry_btn: Option<gtk::Button>,
-    batch_stars3_btn: Option<gtk::Button>,
     thumb_scale: Option<gtk::Scale>,
     zoom_bar: Option<Rc<IrisZoomBar>>,
     culling_dock: Option<Rc<FloatingCullingDock>>,
@@ -432,6 +426,9 @@ struct WindowState {
     spinner_box: Option<gtk::Box>,
     spinner: Option<gtk::Spinner>,
     root_toolbar_view: Option<adw::ToolbarView>,
+    thumb_progress_revealer: Option<gtk::Revealer>,
+    thumb_progress_bar: Option<gtk::ProgressBar>,
+    thumb_progress_label: Option<gtk::Label>,
     guide_dialog: Option<glib::WeakRef<adw::Dialog>>,
 }
 
@@ -443,8 +440,10 @@ impl Default for WindowState {
         let selection = gtk::SingleSelection::new(Some(filter_model.clone()));
         let cache = Arc::new(ImageCache::with_defaults());
         let thumb_pool = Arc::new(ThumbnailWorkerPool::new(Arc::clone(&cache)));
+        let thumb_prewarmer = ThumbPrewarmer::new(Arc::clone(&thumb_pool));
         let (decode_tx, _) = async_channel::unbounded();
         let (extended_tx, _) = async_channel::unbounded();
+        let (thumb_progress_tx, _) = async_channel::unbounded();
         Self {
             folder: None,
             last_opened_folder: None,
@@ -465,9 +464,11 @@ impl Default for WindowState {
             undo: UndoManager::new(),
             cache,
             thumb_pool,
+            thumb_prewarmer,
             active_decode_worker: ActiveDecodeWorker::new(),
             decode_tx,
             extended_tx,
+            thumb_progress_tx,
             io_queue: None,
             user_modified_asset_ids: HashSet::new(),
             cancelled_copy_asset_ids: HashSet::new(),
@@ -511,14 +512,6 @@ impl Default for WindowState {
             filter_menu_btn: None,
             filter_btn_label: None,
             filter_mode_btns: Vec::new(),
-            batch_menu_btn: None,
-            batch_dest_label: None,
-            batch_reset_btn: None,
-            batch_include_jpg_btn: None,
-            batch_auto_advance_btn: None,
-            batch_remove_target_btn: None,
-            batch_retry_btn: None,
-            batch_stars3_btn: None,
             thumb_scale: None,
             zoom_bar: None,
             culling_dock: None,
@@ -538,6 +531,9 @@ impl Default for WindowState {
             spinner_box: None,
             spinner: None,
             root_toolbar_view: None,
+            thumb_progress_revealer: None,
+            thumb_progress_bar: None,
+            thumb_progress_label: None,
             guide_dialog: None,
         }
     }
@@ -669,6 +665,8 @@ impl IrisWindow {
                         reopen_btn,
                         eval_mode,
                         hydration_epoch,
+                        folder_thumb_epoch,
+                        thumb_progress_tx,
                     ) = {
                         let mut st = win.imp().state.borrow_mut();
                         if let Some(ref q) = st.io_queue {
@@ -687,7 +685,8 @@ impl IrisWindow {
                         }
                         st.filter_counts = counts;
                         st.undo.clear();
-                        st.thumb_pool.advance_folder_epoch();
+                        st.thumb_prewarmer.cancel();
+                        let folder_thumb_epoch = st.thumb_pool.advance_folder_epoch();
                         st.cache.clear();
                         let _ = st.cache.advance_epoch();
                         st.active_decode_asset_id = None;
@@ -703,6 +702,8 @@ impl IrisWindow {
                             st.reopen_last_btn.clone(),
                             st.evaluation_mode,
                             st.xmp_hydration_epoch,
+                            folder_thumb_epoch,
+                            st.thumb_progress_tx.clone(),
                         )
                     };
 
@@ -738,6 +739,11 @@ impl IrisWindow {
                         c.grab_focus();
                     }
 
+                    win.imp().state.borrow().thumb_prewarmer.start(
+                        scan.assets.clone(),
+                        folder_thumb_epoch,
+                        thumb_progress_tx,
+                    );
                     if eval_mode && scan.needs_background_xmp_hydration {
                         win.hydrate_xmp_in_background(scan.assets, hydration_epoch);
                     }
@@ -823,6 +829,7 @@ impl IrisWindow {
 
         let (decode_tx, decode_rx) = async_channel::unbounded::<DecodeMsg>();
         let (extended_tx, extended_rx) = async_channel::unbounded::<ExtendedMetaMsg>();
+        let (thumb_progress_tx, thumb_progress_rx) = async_channel::bounded::<ThumbProgress>(128);
         let (sync_tx, sync_rx) = async_channel::unbounded::<SyncQueueEvent>();
         let io_queue = IoSyncQueue::new(sync_tx);
 
@@ -830,6 +837,7 @@ impl IrisWindow {
             let mut st = self.imp().state.borrow_mut();
             st.decode_tx = decode_tx;
             st.extended_tx = extended_tx;
+            st.thumb_progress_tx = thumb_progress_tx;
             st.io_queue = Some(io_queue);
             st.last_opened_folder = cfg.last_opened_folder.clone();
             st.selected_target_dir = cfg.selected_target_dir.clone();
@@ -865,6 +873,15 @@ impl IrisWindow {
             while let Ok(ev) = sync_rx.recv().await {
                 if let Some(win) = win_weak.upgrade() {
                     win.on_sync_queue_event(ev);
+                }
+            }
+        });
+
+        let win_weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            while let Ok(msg) = thumb_progress_rx.recv().await {
+                if let Some(win) = win_weak.upgrade() {
+                    win.on_thumb_progress(msg);
                 }
             }
         });
@@ -1063,7 +1080,7 @@ impl IrisWindow {
         feedback_badge.set_visible(false);
 
         // Bottom-left clickable EXIF micro-pill (when EXIF sidebar is closed)
-        let exif_micro_icon = gtk::Image::from_icon_name("info-symbolic");
+        let exif_micro_icon = gtk::Image::from_icon_name("dialog-information-symbolic");
         exif_micro_icon.set_pixel_size(14);
         exif_micro_icon.add_css_class("iris-exif-icon");
         let exif_micro_pill_lbl = gtk::Label::new(None);
@@ -1327,7 +1344,7 @@ impl IrisWindow {
         });
 
         let sidebar_btn = gtk::ToggleButton::new();
-        sidebar_btn.set_icon_name("info-symbolic");
+        sidebar_btn.set_icon_name("dialog-information-symbolic");
         sidebar_btn.set_tooltip_text(Some("Pannello EXIF & Istogramma (I)"));
 
         let grid_toggle_btn = gtk::ToggleButton::new();
@@ -1357,21 +1374,9 @@ impl IrisWindow {
 
         let (filter_menu_btn, filter_btn_label, filter_mode_btns) = self.build_filter_menu();
         filter_menu_btn.set_visible(cfg.evaluation_mode);
-        let (
-            batch_menu_btn,
-            batch_dest_label,
-            batch_reset_btn,
-            batch_include_jpg_btn,
-            batch_auto_advance_btn,
-            batch_remove_target_btn,
-            batch_retry_btn,
-            batch_stars3_btn,
-        ) = self.build_batch_menu();
-        batch_stars3_btn.set_visible(cfg.evaluation_mode);
         let app_menu_btn = self.build_app_menu();
 
         header_bar.pack_end(&app_menu_btn);
-        header_bar.pack_end(&batch_menu_btn);
         header_bar.pack_end(&filter_menu_btn);
         header_bar.pack_end(&grid_toggle_btn);
         header_bar.pack_end(&sidebar_btn);
@@ -1397,10 +1402,32 @@ impl IrisWindow {
             }
         });
 
+        let thumb_progress_label = gtk::Label::new(Some("Caricamento anteprime: 0%"));
+        thumb_progress_label.add_css_class("iris-thumb-progress-label");
+        thumb_progress_label.set_xalign(0.0);
+
+        let thumb_progress_bar = gtk::ProgressBar::new();
+        thumb_progress_bar.add_css_class("iris-thumb-progress-track");
+        thumb_progress_bar.set_hexpand(true);
+        thumb_progress_bar.set_valign(gtk::Align::Center);
+
+        let thumb_progress_box = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        thumb_progress_box.add_css_class("iris-thumb-progress-bar");
+        thumb_progress_box.append(&thumb_progress_label);
+        thumb_progress_box.append(&thumb_progress_bar);
+
+        let thumb_progress_revealer = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideUp)
+            .transition_duration(180)
+            .reveal_child(false)
+            .child(&thumb_progress_box)
+            .build();
+
         let root_toolbar_view = adw::ToolbarView::new();
         root_toolbar_view.set_top_bar_style(adw::ToolbarStyle::Flat);
         root_toolbar_view.set_extend_content_to_top_edge(true);
         root_toolbar_view.add_top_bar(&header_bar);
+        root_toolbar_view.add_bottom_bar(&thumb_progress_revealer);
         root_toolbar_view.set_content(Some(&split_view));
 
         let toast_overlay = adw::ToastOverlay::new();
@@ -1432,14 +1459,6 @@ impl IrisWindow {
             st.filter_menu_btn = Some(filter_menu_btn);
             st.filter_btn_label = Some(filter_btn_label);
             st.filter_mode_btns = filter_mode_btns;
-            st.batch_menu_btn = Some(batch_menu_btn);
-            st.batch_dest_label = Some(batch_dest_label);
-            st.batch_reset_btn = Some(batch_reset_btn);
-            st.batch_include_jpg_btn = Some(batch_include_jpg_btn);
-            st.batch_auto_advance_btn = Some(batch_auto_advance_btn);
-            st.batch_remove_target_btn = Some(batch_remove_target_btn);
-            st.batch_retry_btn = Some(batch_retry_btn);
-            st.batch_stars3_btn = Some(batch_stars3_btn);
             st.thumb_scale = Some(thumb_scale);
             st.zoom_bar = Some(zoom_bar);
             st.culling_dock = Some(culling_dock);
@@ -1459,6 +1478,9 @@ impl IrisWindow {
             st.spinner_box = Some(spinner_box);
             st.spinner = Some(spinner);
             st.root_toolbar_view = Some(root_toolbar_view);
+            st.thumb_progress_revealer = Some(thumb_progress_revealer);
+            st.thumb_progress_bar = Some(thumb_progress_bar);
+            st.thumb_progress_label = Some(thumb_progress_label);
         }
 
         // Sync selection changes across Single View, Filmstrip, and Grid View
@@ -1666,6 +1688,100 @@ impl IrisWindow {
             }
         });
         self.add_action(&clear_cache_action);
+
+        let use_local_target_action = gio::SimpleAction::new("use-local-selected-folder", None);
+        let win_weak = self.downgrade();
+        use_local_target_action.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                win.use_local_selected_folder();
+            }
+        });
+        self.add_action(&use_local_target_action);
+
+        let reset_target_action = gio::SimpleAction::new("reset-selected-target-dir", None);
+        let win_weak = self.downgrade();
+        reset_target_action.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                win.reset_selected_target_dir();
+            }
+        });
+        self.add_action(&reset_target_action);
+
+        let copy_include_jpg_action = gio::SimpleAction::new_stateful(
+            "copy-include-jpg",
+            None,
+            &cfg.copy_include_jpg.to_variant(),
+        );
+        let win_weak = self.downgrade();
+        copy_include_jpg_action.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                win.toggle_copy_include_jpg();
+            }
+        });
+        self.add_action(&copy_include_jpg_action);
+
+        let auto_advance_action = gio::SimpleAction::new_stateful(
+            "auto-advance-on-pick",
+            None,
+            &cfg.auto_advance_on_pick.to_variant(),
+        );
+        let win_weak = self.downgrade();
+        auto_advance_action.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                win.toggle_auto_advance_on_pick();
+            }
+        });
+        self.add_action(&auto_advance_action);
+
+        let remove_target_action = gio::SimpleAction::new("remove-target-copy", None);
+        remove_target_action.set_enabled(false);
+        let win_weak = self.downgrade();
+        remove_target_action.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                if let Some((_, po)) = win.current_photo_object() {
+                    win.request_remove_target_copy(po.asset_id() as usize);
+                }
+            }
+        });
+        self.add_action(&remove_target_action);
+
+        let retry_failed_action = gio::SimpleAction::new("retry-failed-copies", None);
+        retry_failed_action.set_enabled(false);
+        let win_weak = self.downgrade();
+        retry_failed_action.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                win.retry_failed_target_copies();
+            }
+        });
+        self.add_action(&retry_failed_action);
+
+        let copy_current_action = gio::SimpleAction::new("copy-current-to-selected", None);
+        let win_weak = self.downgrade();
+        copy_current_action.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                win.transfer_current_to_selected(false);
+            }
+        });
+        self.add_action(&copy_current_action);
+
+        let move_current_action = gio::SimpleAction::new("move-current-to-selected", None);
+        let win_weak = self.downgrade();
+        move_current_action.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                win.transfer_current_to_selected(true);
+            }
+        });
+        self.add_action(&move_current_action);
+
+        let batch_stars3_action = gio::SimpleAction::new("batch-copy-stars3", None);
+        batch_stars3_action.set_enabled(cfg.evaluation_mode);
+        let win_weak = self.downgrade();
+        batch_stars3_action.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                win.batch_selected(false, false);
+            }
+        });
+        self.add_action(&batch_stars3_action);
     }
 
     fn show_guide_dialog(&self) {
@@ -1687,12 +1803,59 @@ impl IrisWindow {
     fn build_app_menu(&self) -> gtk::MenuButton {
         let menu = gio::Menu::new();
 
-        let files_section = gio::Menu::new();
-        files_section.append(Some("Ispeziona singolo file…"), Some("win.open-file"));
-        files_section.append(
-            Some("Seleziona cartella SELEZIONATE…"),
+        let target_submenu = gio::Menu::new();
+        let target_dest_section = gio::Menu::new();
+        target_dest_section.append(
+            Some("Scegli cartella Backup…"),
             Some("win.select-selected-folder"),
         );
+        target_dest_section.append(
+            Some("Usa Backup/ in cartella corrente"),
+            Some("win.use-local-selected-folder"),
+        );
+        target_dest_section.append(
+            Some("Chiedi cartella Backup alla prossima selezione"),
+            Some("win.reset-selected-target-dir"),
+        );
+        target_submenu.append_section(None, &target_dest_section);
+
+        let target_opts_section = gio::Menu::new();
+        target_opts_section.append(
+            Some("Copia anche JPG abbinato"),
+            Some("win.copy-include-jpg"),
+        );
+        target_opts_section.append(
+            Some("Auto-Advance dopo Backup (Shift+A)"),
+            Some("win.auto-advance-on-pick"),
+        );
+        target_submenu.append_section(None, &target_opts_section);
+
+        let target_actions_section = gio::Menu::new();
+        target_actions_section.append(
+            Some("Copia corrente in Backup (Shift+C)"),
+            Some("win.copy-current-to-selected"),
+        );
+        target_actions_section.append(
+            Some("Sposta corrente in Backup (Shift+M)"),
+            Some("win.move-current-to-selected"),
+        );
+        target_actions_section.append(
+            Some("Rimuovi copia da Backup (Shift+Canc)"),
+            Some("win.remove-target-copy"),
+        );
+        target_actions_section.append(
+            Some("Riprova copie fallite"),
+            Some("win.retry-failed-copies"),
+        );
+        target_actions_section.append(
+            Some("Copia foto con ★ ≥ 3 in Backup/"),
+            Some("win.batch-copy-stars3"),
+        );
+        target_submenu.append_section(None, &target_actions_section);
+
+        let files_section = gio::Menu::new();
+        files_section.append(Some("Ispeziona singolo file…"), Some("win.open-file"));
+        files_section.append_submenu(Some("Cartella Backup"), &target_submenu);
         menu.append_section(None, &files_section);
 
         let view_section = gio::Menu::new();
@@ -1846,169 +2009,13 @@ impl IrisWindow {
         }
     }
 
-    fn make_popover_btn(
-        &self,
-        popover: &gtk::Popover,
-        title: &str,
-        close_on_click: bool,
-        on_click: impl Fn(&IrisWindow) + 'static,
-    ) -> gtk::Button {
-        let btn = gtk::Button::with_label(title);
-        btn.add_css_class("flat");
-        if let Some(child_lbl) = btn.child().and_downcast::<gtk::Label>() {
-            child_lbl.set_xalign(0.0);
-        }
-        let win_weak = self.downgrade();
-        let pop_weak = popover.downgrade();
-        btn.connect_clicked(move |_| {
-            if close_on_click {
-                if let Some(pop) = pop_weak.upgrade() {
-                    pop.popdown();
-                }
-            }
-            if let Some(win) = win_weak.upgrade() {
-                on_click(&win);
-            }
-        });
-        btn
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn build_batch_menu(
-        &self,
-    ) -> (
-        gtk::MenuButton,
-        gtk::Label,
-        gtk::Button,
-        gtk::Button,
-        gtk::Button,
-        gtk::Button,
-        gtk::Button,
-        gtk::Button,
-    ) {
-        let popover = gtk::Popover::new();
-        let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        vbox.set_margin_top(6);
-        vbox.set_margin_bottom(6);
-        vbox.set_margin_start(6);
-        vbox.set_margin_end(6);
-
-        let dest_lbl = gtk::Label::new(Some("Target: Scegli Target…"));
-        dest_lbl.add_css_class("dim-label");
-        dest_lbl.add_css_class("caption");
-        dest_lbl.set_xalign(0.0);
-        dest_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-        dest_lbl.set_max_width_chars(34);
-        dest_lbl.set_margin_start(8);
-        dest_lbl.set_margin_end(8);
-        dest_lbl.set_margin_top(2);
-        vbox.append(&dest_lbl);
-
-        vbox.append(
-            &self.make_popover_btn(&popover, "Scegli cartella Target…", true, |w| {
-                w.show_select_selected_folder_dialog()
-            }),
-        );
-        vbox.append(&self.make_popover_btn(
-            &popover,
-            "Usa Selezionate/ in cartella corrente",
-            true,
-            |w| w.use_local_selected_folder(),
-        ));
-
-        let reset_btn = self.make_popover_btn(
-            &popover,
-            "Chiedi Target alla prossima selezione",
-            true,
-            |w| w.reset_selected_target_dir(),
-        );
-        reset_btn.set_visible(false);
-        vbox.append(&reset_btn);
-
-        vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-
-        let include_jpg_btn =
-            self.make_popover_btn(&popover, "[✓] Copia anche JPG abbinato", false, |w| {
-                w.toggle_copy_include_jpg()
-            });
-        vbox.append(&include_jpg_btn);
-
-        let auto_advance_btn = self.make_popover_btn(
-            &popover,
-            "[ ] Auto-Advance dopo Pick (Shift+A)",
-            false,
-            |w| w.toggle_auto_advance_on_pick(),
-        );
-        vbox.append(&auto_advance_btn);
-
-        vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-
-        let remove_target_btn = self.make_popover_btn(
-            &popover,
-            "Rimuovi copia da Target (Shift+Canc)",
-            true,
-            |w| {
-                if let Some((_, po)) = w.current_photo_object() {
-                    w.request_remove_target_copy(po.asset_id() as usize);
-                }
-            },
-        );
-        remove_target_btn.add_css_class("destructive-action");
-        remove_target_btn.set_visible(false);
-        vbox.append(&remove_target_btn);
-
-        let retry_btn = self.make_popover_btn(&popover, "Riprova copie fallite", true, |w| {
-            w.retry_failed_target_copies()
-        });
-        retry_btn.set_visible(false);
-        vbox.append(&retry_btn);
-
-        vbox.append(
-            &self.make_popover_btn(&popover, "Copia corrente (Shift+C)", true, |w| {
-                w.transfer_current_to_selected(false)
-            }),
-        );
-        vbox.append(
-            &self.make_popover_btn(&popover, "Sposta corrente (Shift+M)", true, |w| {
-                w.transfer_current_to_selected(true)
-            }),
-        );
-
-        vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-
-        let batch_stars3_btn = self.make_popover_btn(
-            &popover,
-            "Copia foto con ★ ≥ 3 in Selezionate/",
-            true,
-            |w| w.batch_selected(false, false),
-        );
-        vbox.append(&batch_stars3_btn);
-
-        popover.set_child(Some(&vbox));
-        let menu_btn = gtk::MenuButton::builder()
-            .icon_name("edit-copy-symbolic")
-            .popover(&popover)
-            .tooltip_text("Azioni Target / Selezionate")
-            .build();
-        (
-            menu_btn,
-            dest_lbl,
-            reset_btn,
-            include_jpg_btn,
-            auto_advance_btn,
-            remove_target_btn,
-            retry_btn,
-            batch_stars3_btn,
-        )
-    }
-
     fn target_display_name(&self) -> (String, bool) {
         let st = self.imp().state.borrow();
         match st.selected_target_dir.as_ref() {
-            None => ("Scegli Target…".to_string(), false),
-            Some(p) if p.as_os_str().is_empty() => ("Scegli Target…".to_string(), false),
+            None => ("Scegli cartella Backup…".to_string(), false),
+            Some(p) if p.as_os_str().is_empty() => ("Scegli cartella Backup…".to_string(), false),
             Some(p) if is_local_selected_sentinel(Some(p)) => {
-                ("Selezionate (cartella corrente)".to_string(), true)
+                ("Backup (cartella corrente)".to_string(), true)
             }
             Some(p) => {
                 let name = p
@@ -2023,11 +2030,11 @@ impl IrisWindow {
     }
 
     fn refresh_batch_dest_ui(&self) {
-        let (display, has_target) = self.target_display_name();
+        let (_, has_target) = self.target_display_name();
         let current_backed_up = self
             .current_photo_object()
             .is_some_and(|(_, po)| po.target_status().is_backed_up());
-        let (failed_count, include_jpg, auto_advance) = {
+        let (failed_count, include_jpg, auto_advance, eval_mode) = {
             let st = self.imp().state.borrow();
             let mut failed = 0usize;
             for i in 0..st.store.n_items() {
@@ -2041,30 +2048,49 @@ impl IrisWindow {
                     }
                 }
             }
-            (failed, st.copy_include_jpg, st.auto_advance_on_pick)
+            (
+                failed,
+                st.copy_include_jpg,
+                st.auto_advance_on_pick,
+                st.evaluation_mode,
+            )
         };
 
-        let st = self.imp().state.borrow();
-        if let Some(lbl) = &st.batch_dest_label {
-            lbl.set_text(&format!("Cartella Target: {display}"));
+        if let Some(action) = self
+            .lookup_action("reset-selected-target-dir")
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_enabled(has_target);
         }
-        if let Some(btn) = &st.batch_reset_btn {
-            btn.set_visible(has_target);
+        if let Some(action) = self
+            .lookup_action("copy-include-jpg")
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_state(&include_jpg.to_variant());
         }
-        if let Some(btn) = &st.batch_include_jpg_btn {
-            let mark = if include_jpg { "✓" } else { " " };
-            btn.set_label(&format!("[{mark}] Copia anche JPG abbinato"));
+        if let Some(action) = self
+            .lookup_action("auto-advance-on-pick")
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_state(&auto_advance.to_variant());
         }
-        if let Some(btn) = &st.batch_auto_advance_btn {
-            let mark = if auto_advance { "✓" } else { " " };
-            btn.set_label(&format!("[{mark}] Auto-Advance dopo Pick (Shift+A)"));
+        if let Some(action) = self
+            .lookup_action("remove-target-copy")
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_enabled(current_backed_up);
         }
-        if let Some(btn) = &st.batch_remove_target_btn {
-            btn.set_visible(current_backed_up);
+        if let Some(action) = self
+            .lookup_action("retry-failed-copies")
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_enabled(failed_count > 0);
         }
-        if let Some(btn) = &st.batch_retry_btn {
-            btn.set_visible(failed_count > 0);
-            btn.set_label(&format!("Riprova copie fallite ({failed_count})"));
+        if let Some(action) = self
+            .lookup_action("batch-copy-stars3")
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_enabled(eval_mode);
         }
     }
 
@@ -2376,11 +2402,50 @@ impl IrisWindow {
         }
     }
 
+    fn on_thumb_progress(&self, msg: ThumbProgress) {
+        let (current_epoch, revealer_opt, bar_opt, lbl_opt) = {
+            let st = self.imp().state.borrow();
+            (
+                st.thumb_pool.current_folder_epoch(),
+                st.thumb_progress_revealer.clone(),
+                st.thumb_progress_bar.clone(),
+                st.thumb_progress_label.clone(),
+            )
+        };
+        if msg.epoch != current_epoch {
+            return;
+        }
+        if msg.total == 0 || msg.completed >= msg.total {
+            if let Some(bar) = bar_opt {
+                bar.set_fraction(1.0);
+            }
+            if let Some(rev) = revealer_opt {
+                rev.set_reveal_child(false);
+            }
+            return;
+        }
+        let fraction = (msg.completed as f64 / msg.total as f64).clamp(0.0, 1.0);
+        let pct = ((fraction * 100.0).floor() as usize).min(99);
+        if let Some(lbl) = lbl_opt {
+            lbl.set_text(&format!(
+                "Caricamento anteprime: {pct}% ({} / {})",
+                msg.completed, msg.total
+            ));
+        }
+        if let Some(bar) = bar_opt {
+            bar.set_fraction(fraction);
+        }
+        if let Some(rev) = revealer_opt {
+            rev.set_reveal_child(true);
+        }
+    }
+
     fn clear_all_caches_in_background(&self) {
         let (cache, thumb_pool) = {
             let mut st = self.imp().state.borrow_mut();
             st.active_decode_asset_id = None;
             st.extended_meta_epoch.fetch_add(1, Ordering::AcqRel);
+            st.thumb_prewarmer.cancel();
             st.thumb_pool.advance_folder_epoch();
             (Arc::clone(&st.cache), Arc::clone(&st.thumb_pool))
         };
@@ -2413,6 +2478,31 @@ impl IrisWindow {
                     }
                     if has_selection {
                         win.display_selected_asset();
+                    }
+                    let (store, progress_tx, folder_epoch) = {
+                        let st = win.imp().state.borrow();
+                        (
+                            st.store.clone(),
+                            st.thumb_progress_tx.clone(),
+                            st.thumb_pool.current_folder_epoch(),
+                        )
+                    };
+                    let mut assets = Vec::with_capacity(store.n_items() as usize);
+                    for i in 0..store.n_items() {
+                        if let Some(po) =
+                            store.item(i).and_then(|o| o.downcast::<PhotoObject>().ok())
+                        {
+                            if let Some(a) = po.asset() {
+                                assets.push(a);
+                            }
+                        }
+                    }
+                    if !assets.is_empty() {
+                        win.imp().state.borrow().thumb_prewarmer.start(
+                            assets,
+                            folder_epoch,
+                            progress_tx,
+                        );
                     }
 
                     let msg = if stats.deleted_files == 0 && stats.freed_bytes == 0 {
@@ -3004,7 +3094,7 @@ impl IrisWindow {
 
         let status = po.target_status();
         if status.is_backed_up() {
-            self.show_feedback_badge("Già presente nella destinazione target", true);
+            self.show_feedback_badge("Già presente nella cartella Backup", true);
             if auto_advance && is_single {
                 self.step_asset(1);
             }
@@ -3027,7 +3117,7 @@ impl IrisWindow {
 
         let meta = po.culling();
         self.enqueue_direct_copy_to_target(po, asset, dest_dir, meta, meta, false);
-        self.show_feedback_badge("Copiato nella destinazione target", true);
+        self.show_feedback_badge("Copiato nella cartella Backup", true);
         if auto_advance && is_single {
             self.step_asset(1);
         }
@@ -3057,7 +3147,7 @@ impl IrisWindow {
         }
         if status.is_backed_up() && !status.target_refs.is_empty() {
             self.confirm_remove_target_copy(asset.id, &asset.stem, status.target_refs);
-            self.show_feedback_badge("Backup rimosso dalla destinazione target", false);
+            self.show_feedback_badge("Backup rimosso dalla cartella Backup", false);
         } else {
             self.show_feedback_badge("Nessun backup presente", false);
         }
@@ -3104,16 +3194,7 @@ impl IrisWindow {
     }
 
     fn set_evaluation_mode(&self, enabled: bool) {
-        let (
-            changed,
-            grid_view,
-            filmstrip,
-            filter_btn,
-            batch_stars3_btn,
-            needs_hydration,
-            store,
-            hydration_epoch,
-        ) = {
+        let (changed, grid_view, filmstrip, filter_btn, needs_hydration, store, hydration_epoch) = {
             let mut st = self.imp().state.borrow_mut();
             let changed = st.evaluation_mode != enabled;
             st.evaluation_mode = enabled;
@@ -3127,7 +3208,6 @@ impl IrisWindow {
                 st.grid_view.clone(),
                 st.filmstrip.clone(),
                 st.filter_menu_btn.clone(),
-                st.batch_stars3_btn.clone(),
                 needs_hydration,
                 st.store.clone(),
                 st.xmp_hydration_epoch,
@@ -3156,8 +3236,11 @@ impl IrisWindow {
         if let Some(btn) = filter_btn {
             btn.set_visible(enabled);
         }
-        if let Some(btn) = batch_stars3_btn {
-            btn.set_visible(enabled);
+        if let Some(action) = self
+            .lookup_action("batch-copy-stars3")
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_enabled(enabled);
         }
 
         if !enabled {
@@ -3454,7 +3537,7 @@ impl IrisWindow {
         };
         let status = po.target_status();
         if !status.is_backed_up() || status.target_refs.is_empty() {
-            self.show_toast("Nessuna copia verificata trovata in Target");
+            self.show_toast("Nessuna copia verificata trovata nella cartella Backup");
             return;
         }
 
@@ -3465,12 +3548,12 @@ impl IrisWindow {
             .collect::<Vec<_>>()
             .join("\n");
         let body = format!(
-            "Verranno rimossi dalla cartella Target i seguenti file di {}:\n\n{}\n\nI file originali nella cartella sorgente resteranno intatti.",
+            "Verranno rimossi dalla cartella Backup i seguenti file di {}:\n\n{}\n\nI file originali nella cartella sorgente resteranno intatti.",
             asset.stem, file_bullets
         );
 
         let dialog = adw::AlertDialog::builder()
-            .heading("Rimuovere la copia da Target?")
+            .heading("Rimuovere la copia dalla cartella Backup?")
             .body(&body)
             .build();
         dialog.add_response("cancel", "Annulla");
@@ -3528,7 +3611,7 @@ impl IrisWindow {
 
         self.refresh_batch_dest_ui();
         self.update_undo_header_btn();
-        self.show_undo_toast(&format!("Rimossa copia da Target ({stem})"));
+        self.show_undo_toast(&format!("Rimossa copia dalla cartella Backup ({stem})"));
     }
 
     fn retry_failed_target_copies(&self) {
@@ -3838,7 +3921,9 @@ impl IrisWindow {
             }
             SyncQueueEvent::RemoveTargetFinished { result } => {
                 if let Err(e) = result {
-                    self.show_toast(&format!("Impossibile rimuovere copia da Target: {e}"));
+                    self.show_toast(&format!(
+                        "Impossibile rimuovere copia dalla cartella Backup: {e}"
+                    ));
                 }
             }
             SyncQueueEvent::TrashFinished {
@@ -3877,9 +3962,9 @@ impl IrisWindow {
                 UndoAction::DirectPickAndCopy { stem, .. } => match result {
                     Ok(()) => {
                         self.refresh_batch_dest_ui();
-                        self.show_toast(&format!("Annullata selezione e copia Target: {stem}"));
+                        self.show_toast(&format!("Annullata selezione e copia Backup: {stem}"));
                     }
-                    Err(e) => self.show_toast(&format!("Errore annullamento copia Target: {e}")),
+                    Err(e) => self.show_toast(&format!("Errore annullamento copia Backup: {e}")),
                 },
                 UndoAction::Trashed { index, asset, .. } => match result {
                     Ok(()) => {
@@ -3919,7 +4004,7 @@ impl IrisWindow {
                             self.update_pill_culling(&cur);
                         }
                         self.refresh_batch_dest_ui();
-                        self.show_toast("Copia in Selezionate/ annullata.");
+                        self.show_toast("Copia in Backup/ annullata.");
                     }
                     Err(e) => self.show_toast(&format!("Undo fallito: {e}")),
                 },
@@ -3940,7 +4025,7 @@ impl IrisWindow {
                         self.refresh_filter_menu_counts();
                         filter.changed(gtk::FilterChange::Different);
                         self.display_selected_asset();
-                        self.show_toast("Spostamento in Selezionate/ annullato.");
+                        self.show_toast("Spostamento in Backup/ annullato.");
                     }
                     Err(e) => self.show_toast(&format!("Undo fallito: {e}")),
                 },
@@ -4214,7 +4299,7 @@ impl IrisWindow {
                         });
                     }
                 } else {
-                    self.show_toast(&format!("Annullata selezione Target: {stem}"));
+                    self.show_toast(&format!("Annullata selezione Backup: {stem}"));
                 }
             }
             UndoAction::RemovedFromTarget { asset_id, stem, .. } => {
@@ -4239,12 +4324,12 @@ impl IrisWindow {
                         self.enqueue_direct_copy_to_target(
                             &po, &asset, dest_dir, meta, meta, false,
                         );
-                        self.show_toast(&format!("Ripristino copia in Target: {stem}"));
+                        self.show_toast(&format!("Ripristino copia nella cartella Backup: {stem}"));
                         return;
                     }
                 }
                 self.show_toast(
-                    "Impossibile ripristinare la copia: sorgente o Target non disponibile",
+                    "Impossibile ripristinare la copia: sorgente o cartella Backup non disponibile",
                 );
             }
             UndoAction::Trashed { .. }
@@ -4422,7 +4507,6 @@ impl IrisWindow {
         let st = self.imp().state.borrow();
         st.app_menu_btn.as_ref().is_some_and(|b| b.is_active())
             || st.filter_menu_btn.as_ref().is_some_and(|b| b.is_active())
-            || st.batch_menu_btn.as_ref().is_some_and(|b| b.is_active())
     }
 
     fn schedule_headerbar_hide_timer(&self) {
@@ -4575,11 +4659,7 @@ impl IrisWindow {
         // 2. Pause HeaderBar auto-hide while any HeaderBar popover/menu is open
         let menu_btns = {
             let st = self.imp().state.borrow();
-            [
-                st.app_menu_btn.clone(),
-                st.filter_menu_btn.clone(),
-                st.batch_menu_btn.clone(),
-            ]
+            [st.app_menu_btn.clone(), st.filter_menu_btn.clone()]
         };
         for btn in menu_btns.into_iter().flatten() {
             let win_weak = self.downgrade();
@@ -4970,7 +5050,7 @@ impl IrisWindow {
 
     fn show_select_selected_folder_dialog(&self) {
         let mut builder = gtk::FileDialog::builder()
-            .title("Seleziona cartella Target")
+            .title("Seleziona cartella Backup")
             .modal(true);
 
         let initial_dir = {
@@ -5023,7 +5103,7 @@ impl IrisWindow {
         let mut cfg = AppConfig::load_or_default();
         cfg.selected_target_dir = Some(path.clone());
         if let Err(e) = cfg.save() {
-            self.show_toast(&format!("Impossibile salvare la cartella Target: {e}"));
+            self.show_toast(&format!("Impossibile salvare la cartella Backup: {e}"));
         }
 
         self.refresh_batch_dest_ui();
@@ -5053,7 +5133,7 @@ impl IrisWindow {
         }
 
         let (display, _) = self.target_display_name();
-        self.show_toast(&format!("Cartella Target: {display}"));
+        self.show_toast(&format!("Cartella Backup: {display}"));
     }
 
     fn on_target_folder_pick_cancelled(&self) {
@@ -5064,7 +5144,7 @@ impl IrisWindow {
             was
         };
         if had_pending {
-            self.show_toast("Seleziona una cartella Target per copiare automaticamente la foto");
+            self.show_toast("Seleziona una cartella Backup per copiare automaticamente la foto");
         }
     }
 
@@ -5078,7 +5158,7 @@ impl IrisWindow {
         } else {
             self.refresh_batch_dest_ui();
             self.refresh_target_backup_statuses();
-            self.show_toast("Cartella Target: Selezionate (cartella corrente)");
+            self.show_toast("Cartella Backup: Backup (cartella corrente)");
         }
     }
 
@@ -5096,7 +5176,7 @@ impl IrisWindow {
         } else {
             self.refresh_batch_dest_ui();
             self.refresh_target_backup_statuses();
-            self.show_toast("Cartella Target azzerata: verrà chiesta alla prossima selezione");
+            self.show_toast("Cartella Backup azzerata: verrà chiesta alla prossima selezione");
         }
     }
 
@@ -5111,9 +5191,9 @@ impl IrisWindow {
         let _ = cfg.save();
         self.refresh_batch_dest_ui();
         self.show_toast(if next {
-            "Copia Target: RAW + JPG + XMP"
+            "Copia Backup: RAW + JPG + XMP"
         } else {
-            "Copia Target: solo RAW + XMP"
+            "Copia Backup: solo RAW + XMP"
         });
     }
 

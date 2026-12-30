@@ -727,3 +727,28 @@ listview > row:selected .iris-filmstrip-card {
 .iris-exif-icon {
     color: #FFC107;
 }
+
+.iris-thumb-progress-bar {
+    background-color: rgba(24, 24, 26, 0.94);
+    border-top: 1px solid rgba(255, 255, 255, 0.10);
+    padding: 5px 14px;
+}
+
+.iris-thumb-progress-label {
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum";
+    color: rgba(255, 255, 255, 0.86);
+}
+
+.iris-thumb-progress-track > trough {
+    min-height: 4px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.14);
+}
+
+.iris-thumb-progress-track > trough > progress {
+    min-height: 4px;
+    border-radius: 999px;
+}

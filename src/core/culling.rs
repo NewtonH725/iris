@@ -10,7 +10,7 @@ use crate::core::types::{
 };
 use crate::core::xmp::{update_or_create_xmp_xml, write_xml_atomic_to_path};
 
-pub const SELECTED_DIR_NAME: &str = "Selezionate";
+pub const SELECTED_DIR_NAME: &str = "Backup";
 const MAX_UNDO_STACK: usize = 30;
 static COPY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 

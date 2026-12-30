@@ -39,10 +39,18 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
 
     // 3. Backup-First & Valutazione
     let cull_group = adw::PreferencesGroup::builder()
-        .title("Backup Target &amp; Valutazione")
+        .title("Backup &amp; Valutazione")
         .build();
-    add_shortcut_row(&cull_group, "Backup foto corrente in Target", "space");
-    add_shortcut_row(&cull_group, "Rimuovi backup da Target", "BackSpace");
+    add_shortcut_row(
+        &cull_group,
+        "Copia foto corrente nella cartella Backup",
+        "space",
+    );
+    add_shortcut_row(
+        &cull_group,
+        "Rimuovi backup dalla cartella Backup",
+        "BackSpace",
+    );
     add_shortcut_row(
         &cull_group,
         "Assegna stelle 1–5 o azzera 0 (Modalità valutativa)",
@@ -51,11 +59,11 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
     add_shortcut_row(&cull_group, "Sposta coppia RAW+JPG nel Cestino", "Delete");
     add_shortcut_row(
         &cull_group,
-        "Rimuovi copia da Target (con conferma)",
+        "Rimuovi copia da Backup (con conferma)",
         "<Shift>Delete",
     );
-    add_shortcut_row(&cull_group, "Copia corrente in Selezionate/", "<Shift>c");
-    add_shortcut_row(&cull_group, "Sposta corrente in Selezionate/", "<Shift>m");
+    add_shortcut_row(&cull_group, "Copia corrente in Backup/", "<Shift>c");
+    add_shortcut_row(&cull_group, "Sposta corrente in Backup/", "<Shift>m");
     add_shortcut_row(&cull_group, "Auto-Advance dopo Backup", "<Shift>a");
     add_shortcut_row(&cull_group, "Annulla ultima azione", "<Control>z");
     add_shortcut_row(&cull_group, "Guida interattiva", "F1");
@@ -84,7 +92,7 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
     add_text_row(
         &gesture_group,
         "Swipe Su / Giù (Touch in Fit)",
-        "Backup in Target / Rimuovi backup da Target",
+        "Copia in Backup / Rimuovi da Backup",
     );
     add_text_row(
         &gesture_group,
@@ -94,7 +102,7 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
     add_text_row(
         &gesture_group,
         "Pressione lunga su card (Griglia)",
-        "Toggle diretto Backup / Rimozione Target",
+        "Toggle diretto copia / rimozione Backup",
     );
     page.add(&gesture_group);
 

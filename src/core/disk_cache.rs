@@ -124,6 +124,16 @@ impl DiskThumbnailCache {
         hex
     }
 
+    /// Returns true if a valid cached thumbnail file exists on disk for `key`.
+    pub fn contains_key(&self, key: &str) -> bool {
+        let Some(path) = self.entry_path(key) else {
+            return false;
+        };
+        fs::metadata(&path)
+            .map(|m| (1..=MAX_CACHED_THUMB_FILE_BYTES).contains(&m.len()))
+            .unwrap_or(false)
+    }
+
     /// Loads and decodes a cached JPEG thumbnail into `(width, height, RGBA8)`.
     pub fn get_rgba(&self, key: &str) -> Option<(u32, u32, Arc<Vec<u8>>)> {
         let path = self.entry_path(key)?;

@@ -112,13 +112,13 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
         nav_title: "Backup-First & Valutazione",
         icon_name: "starred-symbolic",
         heading: "Workflow Backup-First & Modalità Valutativa (.xmp)",
-        intro: "Di default Iris adotta il flusso Backup-First: nessuna scrittura .xmp finché non attivi la Modalità valutativa. Premi Spazio (o Swipe Su su touch) per copiare subito nella cartella Target, oppure Backspace (Swipe Giù) per rimuovere il backup.",
+        intro: "Di default Iris adotta il flusso Backup-First: nessuna scrittura .xmp finché non attivi la Modalità valutativa. Premi Spazio (o Swipe Su su touch) per copiare subito nella cartella Backup, oppure Backspace (Swipe Giù) per rimuovere il backup.",
         image_bytes: Some(include_bytes!("../../assets/guide/03_culling_xmp.svg")),
         callouts: &[
             CalloutItem {
                 num: "1",
-                title: "Backup diretto in Target (Spazio / Backspace)",
-                detail: "Bordo verde e badge Backup sulle foto copiate in Target; in Griglia la pressione lunga esegue il toggle diretto.",
+                title: "Backup diretto (Spazio / Backspace)",
+                detail: "Bordo verde e badge Backup sulle foto copiate nella cartella Backup; in Griglia la pressione lunga esegue il toggle diretto.",
             },
             CalloutItem {
                 num: "2",
@@ -133,7 +133,7 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
         ],
         steps: &[
             StepItem {
-                text: "Copia in Target o rimuovi il backup dalla destinazione Target",
+                text: "Copia nella cartella Backup o rimuovi il backup",
                 keys: &["Spazio", "Backspace"],
             },
             StepItem {
@@ -148,10 +148,10 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
     },
     GuideSection {
         id: "filter-batch",
-        nav_title: "Filtra & Azioni Target",
+        nav_title: "Filtra & Cartella Backup",
         icon_name: "funnel-symbolic",
-        heading: "Filtra Foto & Azioni Target / Selezionate",
-        intro: "In Modalità valutativa puoi filtrare per stelle (Tutte, ★ ≥ 1, ★ ≥ 3, ★ = 5) e copiare in blocco le foto con ★ ≥ 3, mantenendo sempre unite le coppie RAW + JPG + XMP.",
+        heading: "Filtra Foto & Azioni Cartella Backup",
+        intro: "In Modalità valutativa puoi filtrare per stelle (Tutte, ★ ≥ 1, ★ ≥ 3, ★ = 5) e copiare in blocco le foto con ★ ≥ 3 nella cartella Backup, mantenendo sempre unite le coppie RAW + JPG + XMP.",
         image_bytes: Some(include_bytes!("../../assets/guide/04_filtri_e_azioni_batch.svg")),
         callouts: &[
             CalloutItem {
@@ -161,8 +161,8 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
             },
             CalloutItem {
                 num: "2",
-                title: "Azioni Target / Selezionate/ (icona copia)",
-                detail: "Mostra la cartella Target attiva, gestisce l'inclusione JPG, l'Auto-Advance, il retry delle copie fallite e la copia batch ★ ≥ 3.",
+                title: "Menu Cartella Backup (menu hamburger)",
+                detail: "Imposta la cartella Backup attiva, gestisce l'inclusione JPG, l'Auto-Advance, il retry delle copie fallite e la copia batch ★ ≥ 3.",
             },
             CalloutItem {
                 num: "3",
@@ -172,7 +172,7 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
         ],
         steps: &[
             StepItem {
-                text: "Copia o sposta la foto corrente nella cartella di destinazione",
+                text: "Copia o sposta la foto corrente nella cartella Backup",
                 keys: &["Shift+C", "Shift+M"],
             },
             StepItem {
@@ -192,7 +192,7 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
             CalloutItem {
                 num: "1",
                 title: "Impostazioni & Manutenzione…",
-                detail: "Gestisci flusso Backup & Target, aggiornamenti automatici e verifica/pulizia della cache miniature su disco.",
+                detail: "Gestisci flusso Backup, aggiornamenti automatici e verifica/pulizia della cache miniature su disco.",
             },
             CalloutItem {
                 num: "2",
@@ -223,7 +223,7 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
     GuideSection {
         id: "exif",
         nav_title: "Pannello EXIF & Istogramma",
-        icon_name: "info-symbolic",
+        icon_name: "dialog-information-symbolic",
         heading: "Pannello EXIF & Istogramma RGB Live",
         intro: "Il pannello laterale destro mostra in tempo reale l'istogramma RGB + Luminanza e i metadati ottici completi letti direttamente dal file.",
         image_bytes: Some(include_bytes!("../../assets/guide/06_exif_istogramma.svg")),
@@ -285,7 +285,7 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
                 keys: &["F11 / F", "Esc"],
             },
             StepItem {
-                text: "Backup in Target / Rimuovi backup da Target",
+                text: "Copia in Backup / Rimuovi da Backup",
                 keys: &["Spazio", "Backspace"],
             },
             StepItem {
@@ -297,11 +297,11 @@ const GUIDE_SECTIONS: &[GuideSection] = &[
                 keys: &["Shift+A"],
             },
             StepItem {
-                text: "Copia / Sposta coppia nella cartella Target",
+                text: "Copia / Sposta coppia nella cartella Backup",
                 keys: &["Shift+C", "Shift+M"],
             },
             StepItem {
-                text: "Rimuovi copia da Target (con conferma)",
+                text: "Rimuovi copia da Backup (con conferma)",
                 keys: &["Shift+Canc"],
             },
             StepItem {

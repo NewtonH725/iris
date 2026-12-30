@@ -27,9 +27,9 @@ pub fn show_settings_dialog(
 ) {
     let page = adw::PreferencesPage::new();
 
-    // 1. Flusso Backup & Target
+    // 1. Flusso Backup
     let backup_group = adw::PreferencesGroup::builder()
-        .title("Flusso Backup &amp; Target")
+        .title("Flusso Backup")
         .build();
 
     let eval_row = adw::SwitchRow::builder()
@@ -56,7 +56,7 @@ pub fn show_settings_dialog(
 
     let include_jpg_row = adw::SwitchRow::builder()
         .title("Copia anche JPG abbinato")
-        .subtitle("Include il file JPG nelle copie/spostamenti verso Target")
+        .subtitle("Include il file JPG nelle copie/spostamenti nella cartella Backup")
         .active(cfg.copy_include_jpg)
         .build();
     let include_jpg_cb = Rc::new(callbacks.on_copy_include_jpg_changed);

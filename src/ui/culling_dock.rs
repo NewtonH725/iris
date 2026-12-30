@@ -155,7 +155,7 @@ impl FloatingCullingDock {
         target_btn.add_css_class("iris-dock-circle-btn");
         target_btn.add_css_class("iris-dock-target-idle");
         target_btn.set_focusable(false);
-        target_btn.set_tooltip_text(Some("Copia in Target (Spazio)"));
+        target_btn.set_tooltip_text(Some("Copia nella cartella Backup (Spazio)"));
         let target_stack = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         target_stack.set_halign(gtk::Align::Center);
         target_stack.set_valign(gtk::Align::Center);
@@ -413,7 +413,7 @@ impl FloatingCullingDock {
                 self.target_spinner.stop();
                 self.target_spinner.set_visible(false);
                 self.target_btn
-                    .set_tooltip_text(Some("In Target (clicca per rimuovere)"));
+                    .set_tooltip_text(Some("Nella cartella Backup (clicca per rimuovere)"));
             }
             TargetSyncState::Queued | TargetSyncState::Copying => {
                 self.compact_target_icon.set_visible(false);
@@ -443,7 +443,7 @@ impl FloatingCullingDock {
                 self.target_spinner.stop();
                 self.target_spinner.set_visible(false);
                 self.target_btn
-                    .set_tooltip_text(Some("Errore copia Target (clicca per riprovare)"));
+                    .set_tooltip_text(Some("Errore copia Backup (clicca per riprovare)"));
             }
             TargetSyncState::NotCopied => {
                 self.compact_target_icon.set_visible(false);
@@ -457,7 +457,7 @@ impl FloatingCullingDock {
                 self.target_spinner.stop();
                 self.target_spinner.set_visible(false);
                 self.target_btn
-                    .set_tooltip_text(Some("Copia in Target (Spazio)"));
+                    .set_tooltip_text(Some("Copia nella cartella Backup (Spazio)"));
             }
         }
     }
