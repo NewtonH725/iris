@@ -13,6 +13,7 @@ pub const TIFF_HEADER_READ_BYTES: usize = 65_536;
 const JPEG_SOI: [u8; 2] = [0xFF, 0xD8];
 const MAX_TIFF_EMBEDDED_JPEG_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_IFD_VISITS: usize = 32;
+const MAX_IFD_ENTRIES: usize = 512;
 const MAX_SUBIFDS_PER_TAG: usize = 32;
 const MAX_CANDIDATES: usize = 16;
 const HEADER_PROBE_BYTES: usize = 65_536;
@@ -110,7 +111,7 @@ pub fn extract_tiff_preview_from_reader<R: Read + Seek>(
         return (None, Err(e.into()));
     }
 
-    let parsed = match parse_tiff_candidates_from_header(&header_buf, file_len) {
+    let parsed = match parse_tiff_candidates(reader, &header_buf, file_len) {
         Ok(p) => p,
         Err(e) => return (None, Err(e)),
     };
@@ -228,7 +229,98 @@ struct VerifiedCandidate {
     height: u32,
 }
 
-fn parse_tiff_candidates_from_header(
+fn read_tiff_slice_at<R: Read + Seek>(
+    reader: &mut R,
+    header_buf: &[u8],
+    file_len: u64,
+    offset: u64,
+    len: usize,
+) -> Option<Vec<u8>> {
+    let len_u64 = u64::try_from(len).ok()?;
+    let end = offset.checked_add(len_u64)?;
+    if end > file_len {
+        return None;
+    }
+    if let Ok(off_usize) = usize::try_from(offset) {
+        if let Some(buf_end) = off_usize.checked_add(len) {
+            if buf_end <= header_buf.len() {
+                return Some(header_buf[off_usize..buf_end].to_vec());
+            }
+        }
+    }
+    let mut buf = vec![0u8; len];
+    reader.seek(SeekFrom::Start(offset)).ok()?;
+    reader.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn read_ifd_block<R: Read + Seek>(
+    reader: &mut R,
+    header_buf: &[u8],
+    file_len: u64,
+    endian: Endian,
+    ifd_offset: u32,
+) -> Option<(usize, Vec<u8>, u32)> {
+    let off_u64 = ifd_offset as u64;
+    if off_u64 < 8 || off_u64.checked_add(2).is_none_or(|e| e > file_len) {
+        return None;
+    }
+
+    // Fast path: IFD count + entries + next_ifd entirely within the initial 64 KB header buffer.
+    let off_usize = ifd_offset as usize;
+    if let Some(count_end) = off_usize.checked_add(2) {
+        if count_end <= header_buf.len() {
+            let entry_count = endian.u16(&header_buf[off_usize..count_end]) as usize;
+            if entry_count > MAX_IFD_ENTRIES {
+                return None;
+            }
+            let entries_bytes = entry_count.checked_mul(12)?;
+            let entries_end = count_end.checked_add(entries_bytes)?;
+            if entries_end <= header_buf.len() {
+                let next_ifd = entries_end
+                    .checked_add(4)
+                    .filter(|&ne| ne <= header_buf.len())
+                    .map(|ne| endian.u32(&header_buf[entries_end..ne]))
+                    .unwrap_or(0);
+                return Some((
+                    entry_count,
+                    header_buf[count_end..entries_end].to_vec(),
+                    next_ifd,
+                ));
+            }
+        }
+    }
+
+    // Slow path: IFD lies beyond the initial 64 KB header window (common on Leica Q2 DNGs).
+    let mut count_buf = [0u8; 2];
+    reader.seek(SeekFrom::Start(off_u64)).ok()?;
+    reader.read_exact(&mut count_buf).ok()?;
+    let entry_count = endian.u16(&count_buf) as usize;
+    if entry_count > MAX_IFD_ENTRIES {
+        return None;
+    }
+    let entries_bytes = entry_count.checked_mul(12)?;
+    let entries_start = off_u64.checked_add(2)?;
+    let entries_end = entries_start.checked_add(entries_bytes as u64)?;
+    if entries_end > file_len {
+        return None;
+    }
+
+    let has_next_ifd = entries_end.checked_add(4).is_some_and(|ne| ne <= file_len);
+    let read_len = entries_bytes + if has_next_ifd { 4 } else { 0 };
+    let mut block = vec![0u8; read_len];
+    reader.read_exact(&mut block).ok()?;
+    let next_ifd = if has_next_ifd {
+        endian.u32(&block[entries_bytes..entries_bytes + 4])
+    } else {
+        0
+    };
+    block.truncate(entries_bytes);
+    Some((entry_count, block, next_ifd))
+}
+
+fn parse_tiff_candidates<R: Read + Seek>(
+    reader: &mut R,
     header_buf: &[u8],
     file_len: u64,
 ) -> IrisResult<ParsedTiffCandidates> {
@@ -272,24 +364,12 @@ fn parse_tiff_candidates_from_header(
         if ifd_offset < 8 || !visited_ifds.insert(ifd_offset) {
             continue;
         }
-        let off = ifd_offset as usize;
-        let Some(count_end) = off.checked_add(2) else {
-            continue;
-        };
-        if count_end > header_buf.len() {
-            continue;
-        }
 
-        let entry_count = endian.u16(&header_buf[off..count_end]) as usize;
-        let Some(entries_bytes) = entry_count.checked_mul(12) else {
+        let Some((entry_count, entries_buf, next_ifd)) =
+            read_ifd_block(reader, header_buf, file_len, endian, ifd_offset)
+        else {
             continue;
         };
-        let Some(entries_end) = count_end.checked_add(entries_bytes) else {
-            continue;
-        };
-        if entries_end > header_buf.len() {
-            continue;
-        }
 
         let is_ifd0 = ifd_offset == ifd0_offset;
         let mut _new_subfile_type: Option<u32> = None;
@@ -304,8 +384,8 @@ fn parse_tiff_candidates_from_header(
         let mut jpg_from_raw: Option<(u32, u32)> = None;
 
         for idx in 0..entry_count {
-            let e_off = count_end + idx * 12;
-            let entry = &header_buf[e_off..e_off + 12];
+            let e_off = idx * 12;
+            let entry = &entries_buf[e_off..e_off + 12];
             let tag = endian.u16(&entry[0..2]);
             let field_type = endian.u16(&entry[2..4]);
             let count = endian.u32(&entry[4..8]);
@@ -358,15 +438,18 @@ fn parse_tiff_candidates_from_header(
                             }
                         }
                     } else if count > 1 && (field_type == 4 || field_type == 13) {
-                        let arr_off = endian.u32(val_bytes) as usize;
+                        let arr_off = endian.u32(val_bytes) as u64;
                         let n = (count as usize).min(MAX_SUBIFDS_PER_TAG);
-                        if let Some(arr_end) = n.checked_mul(4).and_then(|b| arr_off.checked_add(b))
-                        {
-                            if arr_end <= header_buf.len() {
+                        if let Some(bytes_needed) = n.checked_mul(4) {
+                            if let Some(arr_bytes) = read_tiff_slice_at(
+                                reader,
+                                header_buf,
+                                file_len,
+                                arr_off,
+                                bytes_needed,
+                            ) {
                                 for s_idx in 0..n {
-                                    let s_off = endian.u32(
-                                        &header_buf[arr_off + s_idx * 4..arr_off + s_idx * 4 + 4],
-                                    );
+                                    let s_off = endian.u32(&arr_bytes[s_idx * 4..s_idx * 4 + 4]);
                                     if s_off >= 8 {
                                         queue.push_back(s_off);
                                     }
@@ -379,13 +462,8 @@ fn parse_tiff_candidates_from_header(
             }
         }
 
-        if let Some(next_end) = entries_end.checked_add(4) {
-            if next_end <= header_buf.len() {
-                let next_ifd = endian.u32(&header_buf[entries_end..next_end]);
-                if next_ifd >= 8 {
-                    queue.push_back(next_ifd);
-                }
-            }
+        if next_ifd >= 8 {
+            queue.push_back(next_ifd);
         }
 
         // Ignore raw sensor CFA / LinearRaw IFDs to avoid probing Lossless JPEG sensor streams.
@@ -806,5 +884,82 @@ mod tests {
         let (idx2, res2) = extract_tiff_preview_from_reader(&mut c2, 512, PreviewTier::Full);
         assert!(idx2.is_none());
         assert!(res2.is_err());
+    }
+
+    #[test]
+    fn test_tiff_fastpath_parses_subifd_beyond_64kb_header() {
+        let small_jpeg = make_solid_jpeg(400, 300, [40, 120, 200]);
+        let full_jpeg = make_solid_jpeg(1200, 800, [210, 90, 50]);
+
+        let ifd0_off: u32 = 8;
+        let subifd_arr_off: u32 = 68_000;
+        let subifd_small_off: u32 = 69_000;
+        let subifd_full_off: u32 = 70_000;
+        let small_off: u32 = 71_000;
+        let full_off: u32 = small_off + small_jpeg.len() as u32 + 128;
+
+        let total_len = full_off as usize + full_jpeg.len();
+        let mut buf = vec![0u8; total_len];
+
+        buf[0..2].copy_from_slice(b"II");
+        buf[2..4].copy_from_slice(&42u16.to_le_bytes());
+        buf[4..8].copy_from_slice(&ifd0_off.to_le_bytes());
+
+        // IFD0 at 8 pointing to SubIFDs array beyond 64 KB
+        let mut ifd0 = Vec::new();
+        write_u16(&mut ifd0, 2, false);
+        write_ifd_entry(&mut ifd0, TAG_ORIENTATION, 3, 1, 1, false);
+        write_ifd_entry(&mut ifd0, TAG_SUB_IFDS, 4, 2, subifd_arr_off, false);
+        write_u32(&mut ifd0, 0, false);
+        buf[ifd0_off as usize..ifd0_off as usize + ifd0.len()].copy_from_slice(&ifd0);
+
+        let mut sub_arr = Vec::new();
+        write_u32(&mut sub_arr, subifd_small_off, false);
+        write_u32(&mut sub_arr, subifd_full_off, false);
+        buf[subifd_arr_off as usize..subifd_arr_off as usize + sub_arr.len()]
+            .copy_from_slice(&sub_arr);
+
+        let mut sub_small = Vec::new();
+        write_u16(&mut sub_small, 3, false);
+        write_ifd_entry(&mut sub_small, TAG_COMPRESSION, 3, 1, 7, false);
+        write_ifd_entry(&mut sub_small, TAG_STRIP_OFFSETS, 4, 1, small_off, false);
+        write_ifd_entry(
+            &mut sub_small,
+            TAG_STRIP_BYTE_COUNTS,
+            4,
+            1,
+            small_jpeg.len() as u32,
+            false,
+        );
+        write_u32(&mut sub_small, 0, false);
+        buf[subifd_small_off as usize..subifd_small_off as usize + sub_small.len()]
+            .copy_from_slice(&sub_small);
+
+        let mut sub_full = Vec::new();
+        write_u16(&mut sub_full, 3, false);
+        write_ifd_entry(&mut sub_full, TAG_COMPRESSION, 3, 1, 7, false);
+        write_ifd_entry(&mut sub_full, TAG_STRIP_OFFSETS, 4, 1, full_off, false);
+        write_ifd_entry(
+            &mut sub_full,
+            TAG_STRIP_BYTE_COUNTS,
+            4,
+            1,
+            full_jpeg.len() as u32,
+            false,
+        );
+        write_u32(&mut sub_full, 0, false);
+        buf[subifd_full_off as usize..subifd_full_off as usize + sub_full.len()]
+            .copy_from_slice(&sub_full);
+
+        buf[small_off as usize..small_off as usize + small_jpeg.len()].copy_from_slice(&small_jpeg);
+        buf[full_off as usize..full_off as usize + full_jpeg.len()].copy_from_slice(&full_jpeg);
+
+        let mut cursor = Cursor::new(buf);
+        let (idx_opt, full_res) =
+            extract_tiff_preview_from_reader(&mut cursor, total_len as u64, PreviewTier::Full);
+        let idx = idx_opt.expect("RawPreviewIndex beyond 64 KB");
+        assert!(idx.small.is_some());
+        assert!(idx.full.is_some());
+        assert_eq!(full_res.expect("full preview"), full_jpeg);
     }
 }

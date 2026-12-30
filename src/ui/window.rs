@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use adw::prelude::*;
@@ -168,6 +168,177 @@ struct ExtendedMetaMsg {
     enriched: Arc<DecodedImage>,
 }
 
+struct ActiveDecodeJob {
+    asset: PhotoAsset,
+    epoch: u64,
+    has_ram_thumb: bool,
+    extended_enabled: bool,
+    cache: Arc<ImageCache>,
+    decode_tx: async_channel::Sender<DecodeMsg>,
+}
+
+struct ActiveDecodeSlot {
+    pending: Option<ActiveDecodeJob>,
+    shutdown: bool,
+}
+
+/// Dedicated single-worker latest-wins decoder for the active Single View photo.
+/// Caps active full-resolution decodes to 1 at a time so rapid scrubbing across
+/// heavy 47 MP RAW files never spawns concurrent decode floods.
+struct ActiveDecodeWorker {
+    state: Arc<(Mutex<ActiveDecodeSlot>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ActiveDecodeWorker {
+    fn new() -> Self {
+        let state = Arc::new((
+            Mutex::new(ActiveDecodeSlot {
+                pending: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let state_w = Arc::clone(&state);
+        let handle = std::thread::Builder::new()
+            .name("iris-active-decode".to_string())
+            .spawn(move || loop {
+                let job = {
+                    let (lock, cvar) = &*state_w;
+                    let Ok(mut guard) = lock.lock() else {
+                        return;
+                    };
+                    while guard.pending.is_none() && !guard.shutdown {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.shutdown {
+                        return;
+                    }
+                    guard.pending.take()
+                };
+
+                let Some(job) = job else {
+                    continue;
+                };
+                run_active_decode_job(job);
+            })
+            .ok();
+
+        Self { state, handle }
+    }
+
+    fn enqueue(&self, job: ActiveDecodeJob) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            if !guard.shutdown {
+                guard.pending = Some(job);
+                cvar.notify_one();
+            }
+        }
+    }
+}
+
+impl Drop for ActiveDecodeWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            guard.shutdown = true;
+            guard.pending = None;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_active_decode_job(job: ActiveDecodeJob) {
+    let ActiveDecodeJob {
+        asset,
+        epoch,
+        has_ram_thumb,
+        extended_enabled,
+        cache: cache_for_bg,
+        decode_tx,
+    } = job;
+    let asset_id = asset.id;
+
+    if cache_for_bg.current_epoch() != epoch {
+        return;
+    }
+
+    // Stage 1 (DiskThumbnailCache): emit placeholder immediately (2-10 ms) if cached on disk.
+    if !has_ram_thumb {
+        if let Some(disk_thumb) = cache_for_bg.get_disk_thumbnail(&asset, SHARED_THUMB_DECODE_EDGE)
+        {
+            if cache_for_bg.current_epoch() == epoch {
+                let _ = decode_tx.send_blocking(DecodeMsg {
+                    asset_id,
+                    epoch,
+                    is_placeholder: true,
+                    result: Ok(disk_thumb),
+                });
+            }
+        }
+    }
+
+    if cache_for_bg.current_epoch() != epoch {
+        return;
+    }
+
+    let cached_index = cache_for_bg.get_raw_index(asset_id);
+    let res =
+        decode_full_preview_with_index(&asset, extended_enabled, cached_index.as_ref(), &|| {
+            cache_for_bg.current_epoch() != epoch
+        })
+        .map(|(img, new_idx)| {
+            if let Some(idx) = new_idx {
+                cache_for_bg.insert_raw_index(asset_id, idx);
+            }
+            Arc::new(img)
+        });
+
+    let full_for_thumb = res.as_ref().ok().map(Arc::clone);
+    if let Some(ref img) = full_for_thumb {
+        if cache_for_bg.current_epoch() == epoch {
+            cache_for_bg.insert_full(asset_id, Arc::clone(img));
+        }
+    }
+    let _ = decode_tx.send_blocking(DecodeMsg {
+        asset_id,
+        epoch,
+        is_placeholder: false,
+        result: res,
+    });
+
+    // Warm thumbnail cache asynchronously if not yet populated.
+    if !has_ram_thumb {
+        if let Some(ref full_img) = full_for_thumb {
+            if cache_for_bg.current_epoch() == epoch
+                && cache_for_bg
+                    .peek_thumbnail(asset_id, SHARED_THUMB_DECODE_EDGE)
+                    .is_none()
+            {
+                if let Ok(thumb) = scale_thumbnail_from_decoded(full_img, SHARED_THUMB_DECODE_EDGE)
+                {
+                    let arc_thumb = Arc::new(thumb);
+                    if cache_for_bg.current_epoch() == epoch {
+                        cache_for_bg.insert_thumbnail(
+                            asset_id,
+                            SHARED_THUMB_DECODE_EDGE,
+                            Arc::clone(&arc_thumb),
+                        );
+                        cache_for_bg.save_disk_thumbnail_async(&asset, &arc_thumb, epoch);
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct WindowState {
     folder: Option<PathBuf>,
     last_opened_folder: Option<PathBuf>,
@@ -188,6 +359,7 @@ struct WindowState {
     undo: UndoManager,
     cache: Arc<ImageCache>,
     thumb_pool: Arc<ThumbnailWorkerPool>,
+    active_decode_worker: ActiveDecodeWorker,
     decode_tx: async_channel::Sender<DecodeMsg>,
     extended_tx: async_channel::Sender<ExtendedMetaMsg>,
     io_queue: Option<IoSyncQueue>,
@@ -293,6 +465,7 @@ impl Default for WindowState {
             undo: UndoManager::new(),
             cache,
             thumb_pool,
+            active_decode_worker: ActiveDecodeWorker::new(),
             decode_tx,
             extended_tx,
             io_queue: None,
@@ -913,7 +1086,8 @@ impl IrisWindow {
         let win_weak = self.downgrade();
         exif_micro_pill_btn.connect_clicked(move |_| {
             if let Some(win) = win_weak.upgrade() {
-                if let Some(split) = win.imp().state.borrow().split_view.as_ref() {
+                let split_opt = win.imp().state.borrow().split_view.clone();
+                if let Some(split) = split_opt {
                     split.set_show_sidebar(true);
                 }
             }
@@ -2107,81 +2281,19 @@ impl IrisWindow {
         }
 
         let has_ram_thumb = ram_thumb.is_some();
-        let asset_id = asset.id;
         let cache_for_bg = Arc::clone(&cache);
-        rayon::spawn(move || {
-            if cache_for_bg.current_epoch() != epoch {
-                return;
-            }
-
-            // Stage 1 (DiskThumbnailCache): emit placeholder immediately (2-10 ms) if cached on disk.
-            if !has_ram_thumb {
-                if let Some(disk_thumb) =
-                    cache_for_bg.get_disk_thumbnail(&asset, SHARED_THUMB_DECODE_EDGE)
-                {
-                    if cache_for_bg.current_epoch() == epoch {
-                        let _ = decode_tx.send_blocking(DecodeMsg {
-                            asset_id,
-                            epoch,
-                            is_placeholder: true,
-                            result: Ok(disk_thumb),
-                        });
-                    }
-                }
-            }
-
-            let cached_index = cache_for_bg.get_raw_index(asset_id);
-            let res = decode_full_preview_with_index(
-                &asset,
-                extended_enabled,
-                cached_index.as_ref(),
-                &|| cache_for_bg.current_epoch() != epoch,
-            )
-            .map(|(img, new_idx)| {
-                if let Some(idx) = new_idx {
-                    cache_for_bg.insert_raw_index(asset_id, idx);
-                }
-                Arc::new(img)
-            });
-
-            let full_for_thumb = res.as_ref().ok().map(Arc::clone);
-            if let Some(ref img) = full_for_thumb {
-                if cache_for_bg.current_epoch() == epoch {
-                    cache_for_bg.insert_full(asset_id, Arc::clone(img));
-                }
-            }
-            let _ = decode_tx.send_blocking(DecodeMsg {
-                asset_id,
+        self.imp()
+            .state
+            .borrow()
+            .active_decode_worker
+            .enqueue(ActiveDecodeJob {
+                asset,
                 epoch,
-                is_placeholder: false,
-                result: res,
+                has_ram_thumb,
+                extended_enabled,
+                cache: cache_for_bg,
+                decode_tx,
             });
-
-            // Warm thumbnail cache asynchronously if not yet populated.
-            if !has_ram_thumb {
-                if let Some(ref full_img) = full_for_thumb {
-                    if cache_for_bg.current_epoch() == epoch
-                        && cache_for_bg
-                            .peek_thumbnail(asset_id, SHARED_THUMB_DECODE_EDGE)
-                            .is_none()
-                    {
-                        if let Ok(thumb) =
-                            scale_thumbnail_from_decoded(full_img, SHARED_THUMB_DECODE_EDGE)
-                        {
-                            let arc_thumb = Arc::new(thumb);
-                            if cache_for_bg.current_epoch() == epoch {
-                                cache_for_bg.insert_thumbnail(
-                                    asset_id,
-                                    SHARED_THUMB_DECODE_EDGE,
-                                    Arc::clone(&arc_thumb),
-                                );
-                                cache_for_bg.save_disk_thumbnail_async(&asset, &arc_thumb, epoch);
-                            }
-                        }
-                    }
-                }
-            }
-        });
     }
 
     fn prefetch_neighbors(&self, pos: u32, total: u32) {
@@ -2877,7 +2989,8 @@ impl IrisWindow {
     }
 
     fn backup_asset_to_target(&self, po: &PhotoObject, asset: &PhotoAsset) {
-        let (target_dir_opt, auto_advance, is_single) = {
+        let is_single = !self.is_grid_mode();
+        let (target_dir_opt, auto_advance) = {
             let mut st = self.imp().state.borrow_mut();
             st.cancelled_copy_asset_ids.remove(&asset.id);
             (
@@ -2886,7 +2999,6 @@ impl IrisWindow {
                     st.selected_target_dir.as_deref(),
                 ),
                 st.auto_advance_on_pick,
-                !self.is_grid_mode(),
             )
         };
 
@@ -4583,20 +4695,22 @@ impl IrisWindow {
                         return glib::Propagation::Stop;
                     }
                     gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add if win.is_grid_mode() => {
-                        if let (Some(gv), Some(sc)) = (
-                            win.imp().state.borrow().grid_view.as_ref(),
-                            win.imp().state.borrow().thumb_scale.as_ref(),
-                        ) {
+                        let (gv_opt, sc_opt) = {
+                            let st = win.imp().state.borrow();
+                            (st.grid_view.clone(), st.thumb_scale.clone())
+                        };
+                        if let (Some(gv), Some(sc)) = (gv_opt, sc_opt) {
                             let sz = gv.adjust_thumb_size(24);
                             sc.set_value(sz as f64);
                         }
                         return glib::Propagation::Stop;
                     }
                     gdk::Key::minus | gdk::Key::KP_Subtract if win.is_grid_mode() => {
-                        if let (Some(gv), Some(sc)) = (
-                            win.imp().state.borrow().grid_view.as_ref(),
-                            win.imp().state.borrow().thumb_scale.as_ref(),
-                        ) {
+                        let (gv_opt, sc_opt) = {
+                            let st = win.imp().state.borrow();
+                            (st.grid_view.clone(), st.thumb_scale.clone())
+                        };
+                        if let (Some(gv), Some(sc)) = (gv_opt, sc_opt) {
                             let sz = gv.adjust_thumb_size(-24);
                             sc.set_value(sz as f64);
                         }
@@ -4744,13 +4858,15 @@ impl IrisWindow {
                     glib::Propagation::Stop
                 }
                 gdk::Key::z | gdk::Key::Z => {
-                    if let Some(canvas) = win.imp().state.borrow().canvas.as_ref() {
+                    let canvas_opt = win.imp().state.borrow().canvas.clone();
+                    if let Some(canvas) = canvas_opt {
                         canvas.toggle_fit_100();
                     }
                     glib::Propagation::Stop
                 }
                 gdk::Key::i | gdk::Key::I => {
-                    if let Some(split) = win.imp().state.borrow().split_view.as_ref() {
+                    let split_opt = win.imp().state.borrow().split_view.clone();
+                    if let Some(split) = split_opt {
                         split.set_show_sidebar(!split.shows_sidebar());
                     }
                     glib::Propagation::Stop
@@ -4894,13 +5010,14 @@ impl IrisWindow {
     }
 
     fn on_target_folder_picked(&self, path: PathBuf) {
-        let (pending_id, should_advance, store, is_single) = {
+        let is_single = !self.is_grid_mode();
+        let (pending_id, should_advance, store) = {
             let mut st = self.imp().state.borrow_mut();
             st.selected_target_dir = Some(path.clone());
             let pid = st.pending_direct_copy_asset_id.take();
             let adv = st.pending_direct_copy_auto_advance;
             st.pending_direct_copy_auto_advance = false;
-            (pid, adv, st.store.clone(), !self.is_grid_mode())
+            (pid, adv, st.store.clone())
         };
 
         let mut cfg = AppConfig::load_or_default();

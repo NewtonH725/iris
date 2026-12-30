@@ -1,16 +1,40 @@
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use exif::{In, Reader as ExifReader, Tag, Value};
 
 use crate::core::types::ExifInfo;
 
+/// Upper bound on TIFF/DNG bytes read into RAM for EXIF extraction (prevents loading 80+ MB DNGs).
+const MAX_EXIF_TIFF_HEAD_BYTES: u64 = 1024 * 1024;
+
 /// Reads EXIF metadata from a file path, returning defaults if unavailable.
 pub fn read_exif_from_path(path: &Path) -> ExifInfo {
-    let Ok(file) = File::open(path) else {
+    let Ok(mut file) = File::open(path) else {
         return ExifInfo::default();
     };
+
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_ok() {
+        let is_tiff_magic = matches!(&magic[0..2], b"II" | b"MM")
+            && (magic[2..4] == [42, 0] || magic[2..4] == [0, 42]);
+        if file.seek(SeekFrom::Start(0)).is_ok() && is_tiff_magic {
+            let mut head = Vec::new();
+            if file
+                .by_ref()
+                .take(MAX_EXIF_TIFF_HEAD_BYTES)
+                .read_to_end(&mut head)
+                .is_ok()
+            {
+                let mut cursor = std::io::Cursor::new(&head);
+                return parse_exif_from_reader(&mut cursor);
+            }
+            return ExifInfo::default();
+        }
+        let _ = file.seek(SeekFrom::Start(0));
+    }
+
     let mut reader = BufReader::new(file);
     let mut info = parse_exif_from_reader(&mut reader);
 
@@ -290,5 +314,36 @@ mod tests {
             extract_clean_exif_string(&field).as_deref(),
             Some("XF33mmF1.4 R LM WR")
         );
+    }
+
+    #[test]
+    fn test_read_exif_from_large_tiff_reads_bounded_header() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("iris_exif_large_{nanos}.dng"));
+
+        // Minimal Little-Endian TIFF with IFD0 -> Model = "LEICA Q2\0" and 2.5 MiB padding
+        let mut buf = vec![0u8; 2_500_000];
+        buf[0..2].copy_from_slice(b"II");
+        buf[2..4].copy_from_slice(&42u16.to_le_bytes());
+        buf[4..8].copy_from_slice(&8u32.to_le_bytes());
+        // IFD0 at 8: 1 entry
+        buf[8..10].copy_from_slice(&1u16.to_le_bytes());
+        // Tag 0x0110 (Model), Type 2 (ASCII), Count 9, Offset 64
+        buf[10..12].copy_from_slice(&0x0110u16.to_le_bytes());
+        buf[12..14].copy_from_slice(&2u16.to_le_bytes());
+        buf[14..18].copy_from_slice(&9u32.to_le_bytes());
+        buf[18..22].copy_from_slice(&64u32.to_le_bytes());
+        buf[22..26].copy_from_slice(&0u32.to_le_bytes());
+        buf[64..73].copy_from_slice(b"LEICA Q2\0");
+
+        std::fs::write(&path, &buf).expect("write synthetic dng");
+        let info = read_exif_from_path(&path);
+        assert_eq!(info.camera_model.as_deref(), Some("LEICA Q2"));
+        let _ = std::fs::remove_file(&path);
     }
 }

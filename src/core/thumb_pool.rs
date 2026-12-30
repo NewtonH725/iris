@@ -70,9 +70,9 @@ impl ThumbnailWorkerPool {
         let cores = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        // Keep concurrent thumbnail decodes low (2..=3): each 26-40MP intermediate decode
-        // temporarily allocates 100-160MB before shrinking to 320px.
-        let worker_count = (cores / 3).clamp(2, 3);
+        // Keep concurrent thumbnail decodes low (1..=2): each 26-47MP intermediate decode
+        // temporarily allocates 100-374MB before shrinking to 360px.
+        let worker_count = (cores / 4).clamp(1, 2);
         Self::with_workers(cache, worker_count)
     }
 

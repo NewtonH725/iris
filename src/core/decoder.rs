@@ -21,6 +21,8 @@ use crate::core::types::{
 };
 
 pub const SHARED_THUMB_DECODE_EDGE: u32 = 360;
+/// Maximum texture edge uploaded to GTK4/GPU (protects 8192px-limited Intel/Windows GPUs).
+pub const MAX_DISPLAY_EDGE: u32 = 8_192;
 const MAX_DECODED_EDGE: u32 = 16_384;
 const MAX_DECODED_RGBA_BYTES: usize = 512 * 1024 * 1024;
 const MAX_STANDARD_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -152,13 +154,30 @@ pub fn decode_full_preview_with_index(
     cached_index: Option<&RawPreviewIndex>,
     is_cancelled: &dyn Fn() -> bool,
 ) -> IrisResult<(DecodedImage, Option<RawPreviewIndex>)> {
-    let payload = decode_tier_rgba(
+    let mut payload = decode_tier_rgba(
         asset,
         PreviewTier::Full,
         include_histogram_and_raw_exif,
         cached_index,
         is_cancelled,
     )?;
+    if is_cancelled() {
+        return Err(IrisError::Cancelled);
+    }
+
+    if payload.width > MAX_DISPLAY_EDGE || payload.height > MAX_DISPLAY_EDGE {
+        let (dst_w, dst_h, resized) = resize_rgba_with_filter(
+            payload.width,
+            payload.height,
+            &payload.rgba,
+            MAX_DISPLAY_EDGE,
+            fast_image_resize::FilterType::Bilinear,
+        )?;
+        payload.width = dst_w;
+        payload.height = dst_h;
+        payload.rgba = resized;
+    }
+
     if is_cancelled() {
         return Err(IrisError::Cancelled);
     }
@@ -284,6 +303,22 @@ fn resize_rgba_box(
     rgba_slice: &[u8],
     max_edge: u32,
 ) -> IrisResult<(u32, u32, Vec<u8>)> {
+    resize_rgba_with_filter(
+        full_w,
+        full_h,
+        rgba_slice,
+        max_edge,
+        fast_image_resize::FilterType::Box,
+    )
+}
+
+fn resize_rgba_with_filter(
+    full_w: u32,
+    full_h: u32,
+    rgba_slice: &[u8],
+    max_edge: u32,
+    filter: fast_image_resize::FilterType,
+) -> IrisResult<(u32, u32, Vec<u8>)> {
     let required_len = checked_rgba_len(full_w, full_h)?;
     if rgba_slice.len() < required_len {
         return Err(IrisError::Resize(format!(
@@ -302,8 +337,7 @@ fn resize_rgba_box(
 
     let mut dst_img = Image::new(dst_w, dst_h, PixelType::U8x4);
     let mut resizer = Resizer::new();
-    let options =
-        ResizeOptions::new().resize_alg(ResizeAlg::Convolution(fast_image_resize::FilterType::Box));
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter));
     resizer
         .resize(&src_img, &mut dst_img, Some(&options))
         .map_err(|e| IrisError::Resize(e.to_string()))?;
@@ -734,5 +768,23 @@ mod tests {
 
         let empty_raw = PathBuf::from("/nonexistent_iris_test_zero.raf");
         assert!(crate::core::libraw_ffi::extract_preview_or_fallback(&empty_raw).is_err());
+    }
+
+    #[test]
+    fn oversized_display_image_is_downscaled_within_max_display_edge() {
+        let w = 8368u32;
+        let h = 5584u32;
+        let rgba = vec![128u8; (w * h * 4) as usize];
+        let (dst_w, dst_h, out) = resize_rgba_with_filter(
+            w,
+            h,
+            &rgba,
+            MAX_DISPLAY_EDGE,
+            fast_image_resize::FilterType::Bilinear,
+        )
+        .expect("downscale oversized");
+        assert_eq!(dst_w, MAX_DISPLAY_EDGE);
+        assert!(dst_h > 5400 && dst_h < 5500);
+        assert_eq!(out.len(), (dst_w * dst_h * 4) as usize);
     }
 }

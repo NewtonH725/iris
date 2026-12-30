@@ -116,6 +116,9 @@ pub fn extract_preview_via_worker_exe(exe: &Path, path: &Path) -> IrisResult<Lib
     })?;
 
     let frame_res = read_worker_frame(&mut stdout);
+    if frame_res.is_err() {
+        let _ = child.kill();
+    }
     let status = child.wait().map_err(|e| IrisError::LibRaw {
         code: -13,
         message: format!("Failed to wait for sandboxed LibRaw worker: {e}"),

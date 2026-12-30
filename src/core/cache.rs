@@ -15,8 +15,8 @@ use crate::core::types::{
     DecodedImage, ExifInfo, IrisResult, PhotoAsset, RawPreviewIndex, RgbHistogram,
 };
 
-pub const DEFAULT_FULL_CACHE_BYTES: usize = 768 * 1024 * 1024; // 768 MB
-pub const DEFAULT_THUMB_CACHE_BYTES: usize = 128 * 1024 * 1024; // 128 MB
+pub const DEFAULT_FULL_CACHE_BYTES: usize = 512 * 1024 * 1024; // 512 MB
+pub const DEFAULT_THUMB_CACHE_BYTES: usize = 96 * 1024 * 1024; // 96 MB
 const PREFETCH_DEBOUNCE_MS: u64 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -337,12 +337,12 @@ impl ImageCacheManager {
         self.extended_metadata_enabled.load(Ordering::Acquire)
     }
 
-    /// Creates an `ImageCacheManager` with default budgets (768 MB full, 128 MB thumb, 512 MB disk).
+    /// Creates an `ImageCacheManager` with default budgets (512 MB full, 96 MB thumb, 512 MB disk).
     pub fn with_defaults() -> Self {
         let cpus = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(2, 6);
+            .clamp(1, 2);
         Self::new(DEFAULT_FULL_CACHE_BYTES, DEFAULT_THUMB_CACHE_BYTES, cpus)
     }
 
@@ -517,14 +517,15 @@ impl ImageCacheManager {
     }
 
     /// Advances the request epoch (cancelling stale queued jobs) and schedules
-    /// predictive pre-fetching for `N+1, N+2, N+3, N-1, N-2` in decreasing priority.
+    /// predictive pre-fetching for `N+1, N+2, N-1` in decreasing priority.
     pub fn prefetch_around(&self, assets: &[PhotoAsset], current_idx: usize) {
         let new_epoch = self.request_epoch.fetch_add(1, Ordering::AcqRel) + 1;
 
-        let offsets: &[(isize, u8)] = &[(1, 100), (2, 80), (3, 60), (-1, 50), (-2, 30)];
+        let offsets: &[(isize, u8)] = &[(1, 100), (2, 80), (-1, 60)];
 
         let (lock, cvar) = &*self.queue;
         if let Ok(mut state) = lock.lock() {
+            state.heap.clear();
             for &(offset, priority) in offsets {
                 let target = current_idx as isize + offset;
                 if target >= 0 && (target as usize) < assets.len() {
